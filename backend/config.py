@@ -8,6 +8,35 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 
+def _clean_env_str(key: str, default: str = "") -> str:
+    """Read an environment variable and strip surrounding whitespace and accidental quotes."""
+    raw = os.environ.get(key)
+    if raw is None:
+        return default
+    cleaned = str(raw).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned or default
+
+
+def _clean_env_int(key: str, default: int) -> int:
+    cleaned = _clean_env_str(key, "")
+    if cleaned.isdigit():
+        return int(cleaned)
+    return default
+
+
+def _clean_smtp_password(raw_password: str, smtp_host: str = "") -> str:
+    """Normalize SMTP password: strip surrounding quotes/whitespace and remove Gmail App Password spaces."""
+    cleaned = str(raw_password or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    host_lower = (smtp_host or "").strip().lower()
+    if not host_lower or "gmail.com" in host_lower or "googlemail.com" in host_lower:
+        cleaned = "".join(cleaned.split())
+    return cleaned
+
+
 class Config:
     """Base configuration loaded from environment variables with safe defaults."""
 
@@ -41,13 +70,13 @@ class Config:
     OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
     EXTERNAL_SEARCH_API_KEY = os.environ.get("EXTERNAL_SEARCH_API_KEY", "").strip()
 
-    # Optional SMTP Config
-    SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
-    SMTP_PORT = int(os.environ.get("SMTP_PORT", "587") or 587)
-    SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "").strip()
-    SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").strip()
-    SMTP_FROM_EMAIL = os.environ.get("SMTP_FROM_EMAIL", "noreply@agenticeventplanner.local").strip()
-    SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "True").lower() in ("true", "1", "yes")
+    # SMTP Email OTP Configuration (loaded strictly from environment variables)
+    SMTP_HOST = _clean_env_str("SMTP_HOST", "smtp.gmail.com")
+    SMTP_PORT = _clean_env_int("SMTP_PORT", 587)
+    SMTP_USERNAME = _clean_env_str("SMTP_USERNAME", "")
+    SMTP_PASSWORD = _clean_smtp_password(os.environ.get("SMTP_PASSWORD", ""), SMTP_HOST)
+    SMTP_FROM_EMAIL = _clean_env_str("SMTP_FROM_EMAIL", "") or SMTP_USERNAME
+    SMTP_USE_TLS = _clean_env_str("SMTP_USE_TLS", "True").lower() in ("true", "1", "yes")
 
     # Supabase Auth & Profile Storage Config
     _raw_supa = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
@@ -103,6 +132,7 @@ class TestConfig(Config):
     SMTP_HOST = ""
     SMTP_USERNAME = ""
     SMTP_PASSWORD = ""
+    SMTP_FROM_EMAIL = ""
     TWILIO_ACCOUNT_SID = ""
     TWILIO_AUTH_TOKEN = ""
     TWILIO_FROM_NUMBER = ""

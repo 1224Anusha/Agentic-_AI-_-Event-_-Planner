@@ -34,7 +34,7 @@ def _pending_user() -> User | None:
 
 
 def _auth_err_response(err: AuthServiceError):
-    payload = {"error": err.message}
+    payload = {"success": False, "error": err.message}
     payload.update(err.extra or {})
     return jsonify(payload), err.status_code
 
@@ -317,6 +317,7 @@ def send_inline_email_otp():
     session.pop("inline_verified_email", None)
     return jsonify(
         {
+            "success": True,
             "message": f"OTP sent to {mask_email(email)}. Check your inbox (valid for 5 minutes).",
             "masked_email": mask_email(email),
             "challenge": ch.to_dict(),

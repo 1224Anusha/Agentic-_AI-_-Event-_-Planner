@@ -2,30 +2,34 @@
 
 import logging
 import smtplib
+import ssl
+import sys
 from email.message import EmailMessage
 from typing import Optional
 
-from flask import current_app
-
 from backend.extensions import db
 from backend.models.planning import Notification
+from backend.services.config_service import get_smtp_config
+from backend.utils.helpers import mask_email
 
 logger = logging.getLogger(__name__)
 
 
 def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
-    """Send an email via SMTP when configured; returns True on success, False otherwise."""
+    """Send an email via SMTP STARTTLS when configured; returns True on success, False otherwise."""
     try:
-        host = current_app.config.get("SMTP_HOST", "")
-        port = int(current_app.config.get("SMTP_PORT", 587))
-        username = current_app.config.get("SMTP_USERNAME", "")
-        password = current_app.config.get("SMTP_PASSWORD", "")
-        from_email = current_app.config.get("SMTP_FROM_EMAIL", "noreply@agenticeventplanner.local")
-        use_tls = bool(current_app.config.get("SMTP_USE_TLS", True))
+        smtp_cfg = get_smtp_config()
     except RuntimeError:
         return False
 
-    if not host or not to_email:
+    host = smtp_cfg["host"]
+    port = smtp_cfg["port"]
+    username = smtp_cfg["username"]
+    password = smtp_cfg["password"]
+    from_email = smtp_cfg["from_email"] or username
+    use_tls = smtp_cfg["use_tls"]
+
+    if not host or not to_email or not from_email:
         return False
 
     msg = EmailMessage()
@@ -34,16 +38,28 @@ def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
     msg["To"] = to_email
     msg.set_content(body)
 
+    ssl_context = ssl.create_default_context()
     try:
-        with smtplib.SMTP(host, port, timeout=10) as server:
-            if use_tls:
-                server.starttls()
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            server.ehlo()
+            if use_tls or port == 587:
+                try:
+                    server.starttls(context=ssl_context)
+                except TypeError:
+                    server.starttls()
+                server.ehlo()
             if username and password:
                 server.login(username, password)
             server.send_message(msg)
         return True
     except Exception as exc:
-        logger.warning("SMTP email dispatch skipped/failed: %s", exc)
+        safe_err = str(exc).replace(password, "[REDACTED]") if password else str(exc)
+        err_line = (
+            f"[SMTP NOTIFICATION ERROR] exception={type(exc).__name__} host={host} port={port} "
+            f"user={mask_email(username) if username else '(unset)'} detail={safe_err[:240]}"
+        )
+        logger.warning(err_line)
+        print(err_line, file=sys.stderr, flush=True)
         return False
 
 
