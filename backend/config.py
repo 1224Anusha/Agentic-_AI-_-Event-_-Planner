@@ -12,7 +12,7 @@ class Config:
     """Base configuration loaded from environment variables with safe defaults."""
 
     SECRET_KEY = os.environ.get("SECRET_KEY", "dev-agentic-ai-event-planner-secret-key-2026")
-    INSTANCE_DIR = os.path.join(BASE_DIR, "instance")
+    INSTANCE_DIR = os.path.join("/tmp", "instance")
     os.makedirs(INSTANCE_DIR, exist_ok=True)
 
     _default_db = f"sqlite:///{os.path.join(INSTANCE_DIR, 'event_planner.db')}"
