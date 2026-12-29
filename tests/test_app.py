@@ -3412,6 +3412,99 @@ def test_gmail_smtp_render_env_sanitization_starttls_and_safe_error_logging(app,
     assert "abcdefghijklmnop" not in captured_to.err
 
 
+def test_render_free_tier_https_email_otp_providers_and_errno101_guidance(app, monkeypatch, capsys):
+    """Verify Brevo HTTPS API, Gmail Apps Script Webhook (port 443), and Render Errno 101 SMTP diagnostics."""
+    import errno
+    import re
+
+    client = app.test_client()
+
+    # 1. Render OSError(101) explains Render Free Tier SMTP 587 block clearly without leaking secrets
+    app.config.update(
+        SMTP_HOST="smtp.gmail.com",
+        SMTP_PORT=587,
+        SMTP_USERNAME="render.user@gmail.com",
+        SMTP_PASSWORD="abcd efgh ijkl mnop",
+        SMTP_FROM_EMAIL="render.user@gmail.com",
+        BREVO_API_KEY="",
+        RESEND_API_KEY="",
+        GMAIL_WEBHOOK_URL="",
+    )
+    monkeypatch.setenv("RENDER", "true")
+
+    class NetUnreachableSMTP:
+        def __init__(self, host, port, timeout=20):
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", NetUnreachableSMTP)
+    capsys.readouterr()
+    err_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "renderfree@gmail.com"})
+    assert err_resp.status_code == 502
+    assert "Render Free Tier blocks outbound SMTP ports" in err_resp.get_json()["error"]
+    captured_net = capsys.readouterr()
+    assert f"errno={errno.ENETUNREACH}" in captured_net.err
+    assert "render=True" in captured_net.err
+    assert "abcdefghijklmnop" not in captured_net.err
+
+    # 2. Brevo HTTPS API (port 443) sends & verifies 6-digit OTP without needing SMTP port 587
+    app.config.update(
+        SMTP_HOST="",
+        SMTP_USERNAME="",
+        SMTP_PASSWORD="",
+        SMTP_FROM_EMAIL="render.user@gmail.com",
+        BREVO_API_KEY="xkeysib-test-secret-brevo-key-1234",
+        RESEND_API_KEY="",
+        GMAIL_WEBHOOK_URL="",
+    )
+
+    https_requests = []
+
+    class FakeHttpsResp:
+        def __init__(self, status_code=201, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {"messageId": "<msg-1@brevo>"}
+            self.content = b"ok"
+        def json(self):
+            return self._payload
+
+    def fake_https_post(url, headers=None, json=None, timeout=20):
+        https_requests.append((url, headers or {}, json or {}))
+        return FakeHttpsResp(201, {"ok": True, "messageId": "<ok>"})
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.requests.post", fake_https_post)
+    capsys.readouterr()
+
+    brevo_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "brevo.student@gmail.com"})
+    assert brevo_resp.status_code == 200
+    assert https_requests[-1][0] == "https://api.brevo.com/v3/smtp/email"
+    brevo_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["textContent"]).group(1)
+    assert client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "brevo.student@gmail.com", "otp": brevo_otp},
+    ).status_code == 200
+    captured_brevo = capsys.readouterr()
+    assert "[EMAIL OTP HTTPS SENT] provider=brevo" in captured_brevo.out
+    assert "xkeysib-test-secret-brevo-key-1234" not in captured_brevo.out
+    assert brevo_otp not in captured_brevo.out
+
+    # 3. Gmail Apps Script Webhook (port 443) sends & verifies 6-digit OTP directly from user's Gmail
+    app.config.update(
+        BREVO_API_KEY="",
+        GMAIL_WEBHOOK_URL="https://script.google.com/macros/s/FAKE_DEPLOYMENT_ID/exec",
+        GMAIL_WEBHOOK_SECRET="my-shared-webhook-secret",
+    )
+    wh_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "webhook.student@gmail.com"})
+    assert wh_resp.status_code == 200
+    assert https_requests[-1][0] == "https://script.google.com/macros/s/FAKE_DEPLOYMENT_ID/exec"
+    assert https_requests[-1][2]["secret"] == "my-shared-webhook-secret"
+    wh_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["text"]).group(1)
+    assert client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "webhook.student@gmail.com", "otp": wh_otp},
+    ).status_code == 200
+
+
+
 
 
 

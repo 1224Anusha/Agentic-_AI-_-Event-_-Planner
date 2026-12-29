@@ -36,6 +36,10 @@ SMTP_ENV_KEYS = (
     "SMTP_PASSWORD",
     "SMTP_FROM_EMAIL",
     "SMTP_USE_TLS",
+    "BREVO_API_KEY",
+    "RESEND_API_KEY",
+    "GMAIL_WEBHOOK_URL",
+    "GMAIL_WEBHOOK_SECRET",
 )
 
 
@@ -152,13 +156,27 @@ def get_smtp_config() -> Dict[str, Any]:
     else:
         use_tls = bool(raw_tls)
 
+    brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
+    resend_api_key = sanitize_env_value(current_app.config.get("RESEND_API_KEY", ""))
+    gmail_webhook_url = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_URL", ""))
+    gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
+
+    https_provider = ""
+    if brevo_api_key:
+        https_provider = "brevo"
+    elif resend_api_key:
+        https_provider = "resend"
+    elif gmail_webhook_url:
+        https_provider = "gmail_webhook"
+
     missing: List[str] = []
-    if not host:
-        missing.append("SMTP_HOST")
-    if not username:
-        missing.append("SMTP_USERNAME")
-    if not password:
-        missing.append("SMTP_PASSWORD")
+    if not https_provider:
+        if not host:
+            missing.append("SMTP_HOST")
+        if not username:
+            missing.append("SMTP_USERNAME")
+        if not password:
+            missing.append("SMTP_PASSWORD")
 
     return {
         "host": host,
@@ -167,8 +185,13 @@ def get_smtp_config() -> Dict[str, Any]:
         "password": password,
         "from_email": from_email,
         "use_tls": use_tls,
+        "brevo_api_key": brevo_api_key,
+        "resend_api_key": resend_api_key,
+        "gmail_webhook_url": gmail_webhook_url,
+        "gmail_webhook_secret": gmail_webhook_secret,
+        "https_provider": https_provider,
         "missing": missing,
-        "ready": len(missing) == 0,
+        "ready": bool(https_provider) or len(missing) == 0,
         "source": source,
     }
 
@@ -184,6 +207,7 @@ def get_safe_smtp_diagnostics() -> Dict[str, Any]:
         "password_configured": bool(cfg["password"]),
         "password_length": len(cfg["password"]),
         "use_tls": cfg["use_tls"],
+        "https_provider": cfg["https_provider"] or "none",
         "ready": cfg["ready"],
         "missing": cfg["missing"],
         "source": cfg["source"],
@@ -229,6 +253,7 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
     smtp_host = smtp_cfg["host"]
     smtp_user = smtp_cfg["username"]
     smtp_pass = smtp_cfg["password"]
+    https_email_provider = smtp_cfg["https_provider"]
 
     tw_sid = _cfg("TWILIO_ACCOUNT_SID")
     tw_tok = _cfg("TWILIO_AUTH_TOKEN")
@@ -240,7 +265,7 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
 
     supabase_auth_ready = bool(supabase_url and supabase_anon)
     supabase_admin_ready = bool(supabase_auth_ready and supabase_srv)
-    smtp_ready = bool(smtp_host and smtp_user and smtp_pass)
+    smtp_ready = bool(https_email_provider or (smtp_host and smtp_user and smtp_pass))
     twilio_ready = bool(tw_sid and tw_tok_valid and tw_sender)
 
     live_settings = probe_supabase_auth_settings(supabase_url, supabase_anon) if (probe_live and supabase_auth_ready) else None
