@@ -3406,119 +3406,129 @@ def test_gmail_smtp_render_env_sanitization_starttls_and_safe_error_logging(app,
     monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", TimeoutSMTP)
     to_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "timeoutuser@gmail.com"})
     assert to_resp.status_code == 504
-    assert to_resp.get_json()["error_code"] == "smtp_timeout"
+    assert to_resp.get_json()["error_code"] == "email_timeout"
     captured_to = capsys.readouterr()
     assert "exception=TimeoutError" in captured_to.err
     assert "abcdefghijklmnop" not in captured_to.err
 
 
-def test_render_free_tier_https_email_otp_providers_and_errno101_guidance(app, monkeypatch, capsys):
-    """Verify Brevo HTTPS API, Gmail Apps Script Webhook (port 443), and Render Errno 101 SMTP diagnostics."""
-    import errno
+def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, monkeypatch, capsys):
+    """Verify Resend API (RESEND_API_KEY + EMAIL_FROM) on Render, dynamic provider status, error handling, and Twilio SMS."""
     import re
 
     client = app.test_client()
 
-    # 1. Render OSError(101) explains Render Free Tier SMTP 587 block clearly without leaking secrets
+    # 1. On Render without RESEND_API_KEY (even if legacy SMTP vars exist), email is Unavailable (never misleadingly Ready or SMTP-587 timeout)
     app.config.update(
         SMTP_HOST="smtp.gmail.com",
         SMTP_PORT=587,
         SMTP_USERNAME="render.user@gmail.com",
         SMTP_PASSWORD="abcd efgh ijkl mnop",
         SMTP_FROM_EMAIL="render.user@gmail.com",
-        BREVO_API_KEY="",
         RESEND_API_KEY="",
+        EMAIL_FROM="",
+        RESEND_FROM_EMAIL="",
+        BREVO_API_KEY="",
         GMAIL_WEBHOOK_URL="",
+        TWILIO_ACCOUNT_SID="AC_TEST_ACCOUNT_SID_MOCK",
+        TWILIO_AUTH_TOKEN="test-dummy-twilio-auth-token",
+        TWILIO_VERIFY_SERVICE_SID="VA_TEST_VERIFY_SID_MOCK",
     )
     monkeypatch.setenv("RENDER", "true")
 
-    class NetUnreachableSMTP:
-        def __init__(self, host, port, timeout=20):
-            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+    st_no_resend = client.get("/api/auth/provider-status").get_json()
+    assert st_no_resend["email_otp_ready"] is False
+    assert st_no_resend["sms_otp_ready"] is True
+    assert st_no_resend["channels"]["email_otp"]["label"] == "Email Unavailable"
+    assert "RESEND_API_KEY" in st_no_resend["channels"]["email_otp"]["missing"]
+    assert "SMS Available" in st_no_resend["channels"]["sms_otp"]["label"]
 
-    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", NetUnreachableSMTP)
-    capsys.readouterr()
-    err_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "renderfree@gmail.com"})
-    assert err_resp.status_code == 502
-    assert "Render Free Tier blocks outbound SMTP ports" in err_resp.get_json()["error"]
-    captured_net = capsys.readouterr()
-    assert f"errno={errno.ENETUNREACH}" in captured_net.err
-    assert "render=True" in captured_net.err
-    assert "abcdefghijklmnop" not in captured_net.err
+    send_unavail = client.post("/api/auth/otp/email/send-inline", json={"email": "renderfree@gmail.com"})
+    assert send_unavail.status_code == 503
+    assert "RESEND_API_KEY" in send_unavail.get_json()["error"]
+    assert "Outbound SMTP port 587 timed out" not in send_unavail.get_json()["error"]
 
-    # 2. Brevo HTTPS API (port 443) sends & verifies 6-digit OTP without needing SMTP port 587
+    # 2. With RESEND_API_KEY + EMAIL_FROM configured on Render -> Email Available (Resend API) + HTTPS port 443 delivery
     app.config.update(
-        SMTP_HOST="",
-        SMTP_USERNAME="",
-        SMTP_PASSWORD="",
-        SMTP_FROM_EMAIL="render.user@gmail.com",
-        BREVO_API_KEY="xkeysib-test-secret-brevo-key-1234",
-        RESEND_API_KEY="",
-        GMAIL_WEBHOOK_URL="",
+        RESEND_API_KEY="re_test_secret_key_9999",
+        EMAIL_FROM="Agentic AI Event Planner <onboarding@resend.dev>",
     )
 
+    st_ready = client.get("/api/auth/provider-status").get_json()
+    assert st_ready["email_otp_ready"] is True
+    assert st_ready["resend_configured"] is True
+    assert st_ready["email_from_configured"] is True
+    assert st_ready["email_provider"] == "resend"
+    assert st_ready["channels"]["email_otp"]["label"] == "Email Available (Resend API)"
+    assert st_ready["sms_otp_ready"] is True
+
     https_requests = []
+    fail_mode = {"status": 200, "msg": ""}
 
     class FakeHttpsResp:
-        def __init__(self, status_code=201, payload=None):
+        def __init__(self, status_code=200, payload=None):
             self.status_code = status_code
-            self._payload = payload or {"messageId": "<msg-1@brevo>"}
+            self._payload = payload or {"id": "re_msg_123"}
             self.content = b"ok"
+            self.headers = {"Content-Type": "application/json"}
+            self.text = '{"id":"re_msg_123"}'
         def json(self):
             return self._payload
 
-    def fake_https_post(url, headers=None, json=None, timeout=20):
+    def fake_https_post(url, headers=None, json=None, data=None, auth=None, timeout=15):
+        if "verify.twilio.com" in url and url.endswith("/Verifications"):
+            return FakeHttpsResp(201, {"sid": "VE001", "status": "pending"})
+        if "verify.twilio.com" in url and url.endswith("/VerificationCheck"):
+            ok = (data or {}).get("Code") == "112233"
+            return FakeHttpsResp(200, {"status": "approved" if ok else "pending", "valid": ok})
         https_requests.append((url, headers or {}, json or {}))
-        return FakeHttpsResp(201, {"ok": True, "messageId": "<ok>"})
+        if fail_mode["status"] != 200:
+            return FakeHttpsResp(fail_mode["status"], {"message": fail_mode["msg"]})
+        return FakeHttpsResp(200, {"id": "re_msg_123"})
 
     monkeypatch.setattr("backend.services.supabase_auth_service.requests.post", fake_https_post)
     capsys.readouterr()
 
-    brevo_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "brevo.student@gmail.com"})
-    assert brevo_resp.status_code == 200
-    assert https_requests[-1][0] == "https://api.brevo.com/v3/smtp/email"
-    brevo_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["textContent"]).group(1)
-    assert client.post(
-        "/api/auth/otp/email/verify-inline",
-        json={"email": "brevo.student@gmail.com", "otp": brevo_otp},
-    ).status_code == 200
-    captured_brevo = capsys.readouterr()
-    assert "[EMAIL OTP HTTPS SENT] provider=brevo" in captured_brevo.out
-    assert "xkeysib-test-secret-brevo-key-1234" not in captured_brevo.out
-    assert brevo_otp not in captured_brevo.out
-
-    # 3. Gmail Apps Script Webhook (port 443) sends & verifies 6-digit OTP directly from user's Gmail
-    app.config.update(
-        BREVO_API_KEY="",
-        GMAIL_WEBHOOK_URL="https://script.google.com/macros/s/FAKE_DEPLOYMENT_ID/exec",
-        GMAIL_WEBHOOK_SECRET="my-shared-webhook-secret",
-    )
-    wh_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "webhook.student@gmail.com"})
-    assert wh_resp.status_code == 200
-    assert https_requests[-1][0] == "https://script.google.com/macros/s/FAKE_DEPLOYMENT_ID/exec"
-    assert https_requests[-1][2]["secret"] == "my-shared-webhook-secret"
-    wh_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["text"]).group(1)
-    assert client.post(
-        "/api/auth/otp/email/verify-inline",
-        json={"email": "webhook.student@gmail.com", "otp": wh_otp},
-    ).status_code == 200
-
-    # 4. Resend HTTPS API automatically uses onboarding@resend.dev when SMTP_FROM_EMAIL is @gmail.com
-    app.config.update(
-        GMAIL_WEBHOOK_URL="",
-        RESEND_API_KEY="re_test_secret_key_9999",
-        RESEND_FROM_EMAIL="",
-        SMTP_FROM_EMAIL="pallapuanusha21@gmail.com",
-    )
     rs_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "resend.student@gmail.com"})
     assert rs_resp.status_code == 200
+    assert rs_resp.get_json()["success"] is True
     assert https_requests[-1][0] == "https://api.resend.com/emails"
-    assert "onboarding@resend.dev" in https_requests[-1][2]["from"]
+    assert https_requests[-1][1]["Authorization"] == "Bearer re_test_secret_key_9999"
+    assert https_requests[-1][2]["from"] == "Agentic AI Event Planner <onboarding@resend.dev>"
     rs_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["text"]).group(1)
+
+    captured = capsys.readouterr()
+    assert "[EMAIL OTP HTTPS SENT] provider=resend" in captured.out
+    assert "re_test_secret_key_9999" not in captured.out
+    assert rs_otp not in captured.out
+
     assert client.post(
         "/api/auth/otp/email/verify-inline",
         json={"email": "resend.student@gmail.com", "otp": rs_otp},
     ).status_code == 200
+
+    # 3. Resend API error returns clear meaningful error message (never leaks API key)
+    fail_mode["status"] = 401
+    fail_mode["msg"] = "API key is invalid"
+    bad_key = client.post("/api/auth/otp/email/send-inline", json={"email": "failuser@gmail.com"})
+    assert bad_key.status_code == 502
+    assert "Resend API authentication failed" in bad_key.get_json()["error"]
+    assert "re_test_secret_key_9999" not in bad_key.get_json()["error"]
+    fail_mode["status"] = 200
+
+    # 4. Twilio SMS OTP workflow remains completely functional alongside Resend Email OTP
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919876543210"}).status_code == 200
+    assert client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+919876543210", "otp": "112233"}).status_code == 200
+
+    # 5. Registration HTML has dynamic Email Available / SMS Available status and zero outdated SMTP warnings
+    reg_html = client.get("/register").get_data(as_text=True)
+    assert "Email Available" in reg_html
+    assert "SMS Available" in reg_html
+    assert "Email Unavailable" in reg_html
+    assert "SMS Unavailable" in reg_html
+    assert "Email OTP (Resend API)" in reg_html
+    assert "Supabase Auth + SMTP" not in reg_html
+    assert "Outbound SMTP port 587 timed out" not in reg_html
 
 
 

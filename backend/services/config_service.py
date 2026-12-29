@@ -13,11 +13,13 @@ CREDENTIAL_SPECS = [
     ("SUPABASE_URL", "Supabase project URL (https://<ref>.supabase.co)", "Supabase Auth", False),
     ("SUPABASE_ANON_KEY", "Supabase anon / publishable key", "Supabase Auth", False),
     ("SUPABASE_SERVICE_ROLE_KEY", "Supabase service-role / secret key", "Supabase Admin & Profile Sync", True),
-    ("SMTP_HOST", "SMTP host (e.g. smtp.gmail.com)", "Email OTP / SMTP", False),
-    ("SMTP_PORT", "SMTP port (e.g. 587)", "Email OTP / SMTP", False),
-    ("SMTP_USERNAME", "SMTP username (Gmail address)", "Email OTP / SMTP", False),
-    ("SMTP_PASSWORD", "SMTP password / 16-char Gmail App Password", "Email OTP / SMTP", True),
-    ("SMTP_FROM_EMAIL", "SMTP From email address (defaults to SMTP_USERNAME)", "Email OTP / SMTP", False),
+    ("RESEND_API_KEY", "Resend API key for HTTPS Email OTP (re_...)", "Email OTP / Resend API", True),
+    ("EMAIL_FROM", "Verified sender email address for Resend (e.g. onboarding@resend.dev)", "Email OTP / Resend API", False),
+    ("SMTP_HOST", "Optional local SMTP host", "Email OTP / Local SMTP", False),
+    ("SMTP_PORT", "Optional local SMTP port (587)", "Email OTP / Local SMTP", False),
+    ("SMTP_USERNAME", "Optional local SMTP username", "Email OTP / Local SMTP", False),
+    ("SMTP_PASSWORD", "Optional local SMTP password", "Email OTP / Local SMTP", True),
+    ("SMTP_FROM_EMAIL", "Optional local SMTP From email address", "Email OTP / Local SMTP", False),
     ("TWILIO_ACCOUNT_SID", "Twilio Account SID (AC...)", "SMS OTP / Twilio", False),
     ("TWILIO_AUTH_TOKEN", "Twilio Auth Token", "SMS OTP / Twilio", True),
     ("TWILIO_FROM_NUMBER", "Twilio Verify Service SID (VA...) or Twilio sender number (+...)", "SMS OTP / Twilio", False),
@@ -30,17 +32,18 @@ CREDENTIAL_SPECS = [
 ]
 
 SMTP_ENV_KEYS = (
+    "RESEND_API_KEY",
+    "EMAIL_FROM",
+    "RESEND_FROM_EMAIL",
+    "BREVO_API_KEY",
+    "GMAIL_WEBHOOK_URL",
+    "GMAIL_WEBHOOK_SECRET",
     "SMTP_HOST",
     "SMTP_PORT",
     "SMTP_USERNAME",
     "SMTP_PASSWORD",
     "SMTP_FROM_EMAIL",
     "SMTP_USE_TLS",
-    "BREVO_API_KEY",
-    "RESEND_API_KEY",
-    "RESEND_FROM_EMAIL",
-    "GMAIL_WEBHOOK_URL",
-    "GMAIL_WEBHOOK_SECRET",
 )
 
 
@@ -162,50 +165,69 @@ def get_smtp_config() -> Dict[str, Any]:
 
     brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
     resend_api_key = sanitize_env_value(current_app.config.get("RESEND_API_KEY", ""))
-    resend_from_email = sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
+    email_from = (
+        sanitize_env_value(current_app.config.get("EMAIL_FROM", ""))
+        or sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
+    )
     gmail_webhook_url = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_URL", ""))
     gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
 
     https_provider = ""
-    if brevo_api_key:
-        https_provider = "brevo"
-    elif resend_api_key:
+    if resend_api_key:
         https_provider = "resend"
+    elif brevo_api_key:
+        https_provider = "brevo"
     elif gmail_webhook_url:
         https_provider = "gmail_webhook"
 
+    is_render = bool(os.environ.get("RENDER"))
+    smtp_credentials_present = bool(host and username and password)
+
     missing: List[str] = []
-    if not https_provider:
-        if not host:
-            missing.append("SMTP_HOST")
-        if not username:
-            missing.append("SMTP_USERNAME")
-        if not password:
-            missing.append("SMTP_PASSWORD")
+    if https_provider:
+        ready = True
+    elif is_render:
+        # Render Free Tier blocks outbound SMTP ports (25/465/587); require HTTPS email API (Resend)
+        ready = False
+        missing.append("RESEND_API_KEY")
+        if not email_from:
+            missing.append("EMAIL_FROM")
+    else:
+        ready = smtp_credentials_present
+        if not ready:
+            missing.append("RESEND_API_KEY")
+            if not email_from:
+                missing.append("EMAIL_FROM")
 
     return {
         "host": host,
         "port": port,
         "username": username,
         "password": password,
-        "from_email": from_email,
+        "from_email": email_from or from_email,
+        "email_from": email_from,
         "use_tls": use_tls,
         "brevo_api_key": brevo_api_key,
         "resend_api_key": resend_api_key,
-        "resend_from_email": resend_from_email,
+        "resend_from_email": email_from,
         "gmail_webhook_url": gmail_webhook_url,
         "gmail_webhook_secret": gmail_webhook_secret,
         "https_provider": https_provider,
+        "email_provider": https_provider or ("smtp" if ready else "none"),
+        "is_render": is_render,
         "missing": missing,
-        "ready": bool(https_provider) or len(missing) == 0,
+        "ready": ready,
         "source": source,
     }
 
 
 def get_safe_smtp_diagnostics() -> Dict[str, Any]:
-    """Return non-secret SMTP diagnostics safe for Render server logs (never includes passwords or OTPs)."""
+    """Return non-secret email provider diagnostics safe for Render server logs (never includes secrets or OTPs)."""
     cfg = get_smtp_config()
     return {
+        "email_provider": cfg["email_provider"],
+        "resend_configured": bool(cfg["resend_api_key"]),
+        "email_from_masked": mask_email(cfg["email_from"]) if cfg["email_from"] else "(default: onboarding@resend.dev)",
         "host": cfg["host"] or "(unset)",
         "port": cfg["port"],
         "username_masked": mask_email(cfg["username"]) if cfg["username"] else "(unset)",
@@ -256,10 +278,8 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
     supabase_srv = _cfg("SUPABASE_SERVICE_ROLE_KEY")
 
     smtp_cfg = get_smtp_config()
-    smtp_host = smtp_cfg["host"]
-    smtp_user = smtp_cfg["username"]
-    smtp_pass = smtp_cfg["password"]
     https_email_provider = smtp_cfg["https_provider"]
+    email_provider = smtp_cfg["email_provider"]
 
     tw_sid = _cfg("TWILIO_ACCOUNT_SID")
     tw_tok = _cfg("TWILIO_AUTH_TOKEN")
@@ -271,7 +291,7 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
 
     supabase_auth_ready = bool(supabase_url and supabase_anon)
     supabase_admin_ready = bool(supabase_auth_ready and supabase_srv)
-    smtp_ready = bool(https_email_provider or (smtp_host and smtp_user and smtp_pass))
+    smtp_ready = bool(smtp_cfg["ready"])
     twilio_ready = bool(tw_sid and tw_tok_valid and tw_sender)
 
     live_settings = probe_supabase_auth_settings(supabase_url, supabase_anon) if (probe_live and supabase_auth_ready) else None
@@ -309,6 +329,9 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
         "supabase_auth_configured": supabase_auth_ready,
         "supabase_admin_configured": supabase_admin_ready,
         "smtp_configured": smtp_ready,
+        "resend_configured": bool(smtp_cfg["resend_api_key"]),
+        "email_from_configured": bool(smtp_cfg["email_from"]),
+        "email_provider": email_provider,
         "twilio_configured": twilio_ready,
         "email_otp_ready": email_otp_ready,
         "sms_otp_ready": sms_otp_ready,
@@ -321,15 +344,20 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
             },
             "email_otp": {
                 "ready": email_otp_ready,
-                "label": "Ready (Supabase + SMTP)" if email_otp_ready else "Missing Configuration",
+                "provider": email_provider,
+                "label": (
+                    "Email Available (Resend API)"
+                    if email_provider == "resend"
+                    else ("Email Available" if email_otp_ready else "Email Unavailable")
+                ),
                 "missing": email_missing,
             },
             "sms_otp": {
                 "ready": sms_otp_ready,
                 "label": (
-                    "Ready (Twilio Verify Active)"
-                    if tw_verify
-                    else ("Ready (Supabase + Twilio)" if sms_otp_ready else "Missing Configuration")
+                    "SMS Available (Twilio Verify)"
+                    if (sms_otp_ready and tw_verify)
+                    else ("SMS Available" if sms_otp_ready else "SMS Unavailable")
                 ),
                 "missing": sms_missing,
             },

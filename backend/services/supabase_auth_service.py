@@ -810,18 +810,30 @@ class SupabaseAuthService:
         otp_code: str,
         ip_address: str = "",
     ) -> str:
-        """Send Email OTP over HTTPS (port 443) via Brevo, Resend, or Google Apps Script webhook."""
+        """Send Email OTP over HTTPS (port 443) via Resend API (primary), Brevo, or Gmail Apps Script webhook."""
         provider = smtp_cfg["https_provider"]
-        from_email = smtp_cfg["from_email"] or smtp_cfg["username"] or "noreply@agenticeventplanner.app"
+        from_email = smtp_cfg.get("email_from") or smtp_cfg["from_email"] or smtp_cfg["username"] or "onboarding@resend.dev"
+        resend_from_header = ""
         if provider == "resend":
-            resend_from = smtp_cfg.get("resend_from_email", "")
-            if resend_from:
-                from_email = resend_from
-            else:
-                # Resend rejects unverified free webmail domains like @gmail.com; default to onboarding@resend.dev unless custom domain verified
-                domain = from_email.split("@", 1)[-1].lower() if "@" in from_email else ""
+            raw_from = (smtp_cfg.get("email_from") or smtp_cfg.get("resend_from_email") or "").strip()
+            if raw_from:
+                # Extract bare address if formatted as "Display Name <addr@domain.com>"
+                bare_addr = raw_from
+                if "<" in raw_from and ">" in raw_from:
+                    bare_addr = raw_from.split("<", 1)[1].split(">", 1)[0].strip()
+                domain = bare_addr.split("@", 1)[-1].lower() if "@" in bare_addr else ""
                 if (not domain) or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
                     from_email = "onboarding@resend.dev"
+                    resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
+                elif "<" in raw_from and ">" in raw_from:
+                    from_email = bare_addr
+                    resend_from_header = raw_from
+                else:
+                    from_email = bare_addr
+                    resend_from_header = f"Agentic AI Event Planner <{bare_addr}>"
+            else:
+                from_email = "onboarding@resend.dev"
+                resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
         masked_recipient = mask_email(to_email)
         secrets_to_redact = [
             otp_code,
@@ -836,7 +848,23 @@ class SupabaseAuthService:
         )
 
         try:
-            if provider == "brevo":
+            if provider == "resend":
+                resp = requests.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {smtp_cfg['resend_api_key']}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": resend_from_header,
+                        "to": [to_email],
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                    },
+                    timeout=15,
+                )
+            elif provider == "brevo":
                 resp = requests.post(
                     "https://api.brevo.com/v3/smtp/email",
                     headers={
@@ -851,23 +879,7 @@ class SupabaseAuthService:
                         "textContent": text_body,
                         "htmlContent": html_body,
                     },
-                    timeout=20,
-                )
-            elif provider == "resend":
-                resp = requests.post(
-                    "https://api.resend.com/emails",
-                    headers={
-                        "Authorization": f"Bearer {smtp_cfg['resend_api_key']}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "from": f"Agentic AI Event Planner <{from_email}>",
-                        "to": [to_email],
-                        "subject": subject,
-                        "text": text_body,
-                        "html": html_body,
-                    },
-                    timeout=20,
+                    timeout=15,
                 )
             elif provider == "gmail_webhook":
                 payload: Dict[str, Any] = {
@@ -881,7 +893,7 @@ class SupabaseAuthService:
                 resp = requests.post(
                     smtp_cfg["gmail_webhook_url"],
                     json=payload,
-                    timeout=20,
+                    timeout=15,
                 )
             else:
                 raise AuthServiceError("Unsupported HTTPS email provider configured.", status_code=500)
@@ -894,9 +906,9 @@ class SupabaseAuthService:
             )
             log_auth_audit("inline_email_otp_send", "https_email_error", "email", to_email, None, ip_address, exc_name)
             raise AuthServiceError(
-                f"Could not reach {provider.upper()} email API over HTTPS. Please try again shortly.",
+                "Unable to reach the email delivery service over HTTPS. Please try again shortly.",
                 status_code=502,
-                extra={"error_code": "https_email_network_error"},
+                extra={"error_code": "email_service_unreachable", "provider": provider},
             )
 
         if resp.status_code not in (200, 201, 202):
@@ -907,10 +919,19 @@ class SupabaseAuthService:
                 f"[EMAIL OTP HTTPS ERROR] provider={provider} status={resp.status_code} to={masked_recipient} message={safe_detail}",
             )
             log_auth_audit("inline_email_otp_send", "https_email_rejected", "email", to_email, None, ip_address, f"{provider}:{resp.status_code}")
+            if provider == "resend":
+                if resp.status_code == 401:
+                    user_msg = "Resend API authentication failed. Please check RESEND_API_KEY in server environment variables."
+                elif resp.status_code == 429:
+                    user_msg = "Email delivery rate limit reached on Resend. Please wait a moment and try again."
+                else:
+                    user_msg = f"Resend email delivery failed: {safe_detail}"
+            else:
+                user_msg = f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}"
             raise AuthServiceError(
-                f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}",
-                status_code=502,
-                extra={"error_code": "https_email_rejected"},
+                user_msg,
+                status_code=429 if resp.status_code == 429 else 502,
+                extra={"error_code": "email_provider_rejected", "provider": provider},
             )
 
         if provider == "gmail_webhook":
@@ -948,13 +969,12 @@ class SupabaseAuthService:
             diag = get_safe_smtp_diagnostics()
             _log_render_smtp(
                 "error",
-                f"[SMTP OTP CONFIG ERROR] Missing required env vars={smtp_cfg['missing']} "
-                f"host={diag['host']} port={diag['port']} user={diag['username_masked']} "
-                f"pw_set={diag['password_configured']} https_provider={diag['https_provider']} source={diag['source']}",
+                f"[EMAIL OTP CONFIG ERROR] Missing required env vars={smtp_cfg['missing']} "
+                f"provider={diag['email_provider']} resend_configured={diag['resend_configured']} "
+                f"email_from={diag['email_from_masked']} source={diag['source']}",
             )
             raise ProviderNotConfiguredError(
-                "Email OTP provider is not fully configured on this server. "
-                f"Missing environment variable(s): {', '.join(smtp_cfg['missing'])}.",
+                "Email OTP service is currently unavailable. Configure RESEND_API_KEY and EMAIL_FROM in server environment variables.",
                 missing_services=smtp_cfg["missing"],
             )
 
@@ -1134,38 +1154,32 @@ class SupabaseAuthService:
             except (TimeoutError, socket.timeout) as exc:
                 exc_name = type(exc).__name__
                 safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-                is_render = bool(os.environ.get("RENDER"))
                 _log_render_smtp(
                     "error",
-                    f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                    f"user={masked_user} render={is_render} message={safe_detail}",
+                    f"[EMAIL OTP ERROR] exception={exc_name} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
                 )
-                log_auth_audit("inline_email_otp_send", "smtp_timeout", "email", email, None, ip_address, exc_name)
-                msg_text = (
-                    "Outbound SMTP port 587 timed out on Render (Render Free Tier blocks SMTP ports 25/465/587). "
-                    "Configure BREVO_API_KEY, GMAIL_WEBHOOK_URL, or RESEND_API_KEY for HTTPS (port 443) email delivery."
-                    if is_render
-                    else "Connection to Gmail SMTP server timed out on port 587. Please retry in a moment."
+                log_auth_audit("inline_email_otp_send", "email_timeout", "email", email, None, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Email delivery service timed out. Configure RESEND_API_KEY and EMAIL_FROM for fast HTTPS email delivery, or try again shortly.",
+                    status_code=504,
+                    extra={"error_code": "email_timeout"},
                 )
-                raise AuthServiceError(msg_text, status_code=504, extra={"error_code": "smtp_timeout"})
             except OSError as exc:
                 exc_name = type(exc).__name__
                 err_no = getattr(exc, "errno", None)
                 safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-                is_render = bool(os.environ.get("RENDER"))
                 _log_render_smtp(
                     "error",
-                    f"[SMTP OTP ERROR] exception={exc_name} errno={err_no} host={host} port={port} "
-                    f"user={masked_user} render={is_render} message={safe_detail}",
+                    f"[EMAIL OTP ERROR] exception={exc_name} errno={err_no} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
                 )
-                log_auth_audit("inline_email_otp_send", "smtp_network_error", "email", email, None, ip_address, f"{exc_name}:{err_no}")
-                msg_text = (
-                    "Render Free Tier blocks outbound SMTP ports (25/465/587), preventing direct connection to smtp.gmail.com:587. "
-                    "Add BREVO_API_KEY or GMAIL_WEBHOOK_URL in Render Environment Variables to send OTP emails over HTTPS (port 443)."
-                    if is_render
-                    else "Network error connecting to Gmail SMTP server (smtp.gmail.com:587). Please try again shortly."
+                log_auth_audit("inline_email_otp_send", "email_network_error", "email", email, None, ip_address, f"{exc_name}:{err_no}")
+                raise AuthServiceError(
+                    "Email delivery service is temporarily unreachable. Configure RESEND_API_KEY and EMAIL_FROM for reliable HTTPS email delivery.",
+                    status_code=502,
+                    extra={"error_code": "email_network_error"},
                 )
-                raise AuthServiceError(msg_text, status_code=502, extra={"error_code": "smtp_network_error"})
             except Exception as exc:
                 exc_name = type(exc).__name__
                 safe_detail = _decode_smtp_error(exc, secrets_to_redact)

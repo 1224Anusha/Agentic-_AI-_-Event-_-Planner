@@ -124,11 +124,8 @@ def create_app(config_class=Config) -> Flask:
 
                 smtp_diag = get_safe_smtp_diagnostics()
                 startup_msg = (
-                    f"[SMTP CONFIG STARTUP] ready={smtp_diag['ready']} host={smtp_diag['host']} "
-                    f"port={smtp_diag['port']} starttls={smtp_diag['use_tls']} "
-                    f"https_provider={smtp_diag['https_provider']} "
-                    f"user={smtp_diag['username_masked']} from={smtp_diag['from_email_masked']} "
-                    f"pw_set={smtp_diag['password_configured']} pw_len={smtp_diag['password_length']} "
+                    f"[EMAIL CONFIG STARTUP] ready={smtp_diag['ready']} provider={smtp_diag['email_provider']} "
+                    f"resend_configured={smtp_diag['resend_configured']} email_from={smtp_diag['email_from_masked']} "
                     f"missing={smtp_diag['missing']} source={smtp_diag['source']}"
                 )
                 app.logger.info(startup_msg)
