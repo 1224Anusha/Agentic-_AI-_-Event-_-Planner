@@ -3276,6 +3276,143 @@ def test_six_domain_qr_codes_and_domain_wise_payment_workflow(app):
     assert "adminQrDomainSelect" in adm_html
 
 
+def test_gmail_smtp_render_env_sanitization_starttls_and_safe_error_logging(app, monkeypatch, capsys):
+    """Verify Render os.environ SMTP loading, Gmail App Password space/quote sanitization, STARTTLS 587, and secret-free logs."""
+    import os
+    import re
+    import smtplib
+    from backend.services.config_service import get_safe_smtp_diagnostics, get_smtp_config, sync_env_to_config
+
+    # 1. Simulate Render production environment (no .env file; values come from os.environ with spaces/quotes)
+    monkeypatch.setenv("SMTP_HOST", " smtp.gmail.com ")
+    monkeypatch.setenv("SMTP_PORT", '"587"')
+    monkeypatch.setenv("SMTP_USERNAME", " render.sender@gmail.com ")
+    monkeypatch.setenv("SMTP_PASSWORD", '"abcd efgh ijkl mnop"')
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "")
+    monkeypatch.setenv("SMTP_USE_TLS", "True")
+
+    real_exists = os.path.exists
+    monkeypatch.setattr(
+        "backend.services.config_service.os.path.exists",
+        lambda p: False if str(p).endswith(".env") else real_exists(p),
+    )
+
+    with app.app_context():
+        app.config["TESTING"] = False
+        try:
+            sync_env_to_config()
+            cfg = get_smtp_config()
+            diag = get_safe_smtp_diagnostics()
+        finally:
+            app.config["TESTING"] = True
+
+    assert cfg["source"] == "os.environ"
+    assert cfg["host"] == "smtp.gmail.com"
+    assert cfg["port"] == 587
+    assert cfg["username"] == "render.sender@gmail.com"
+    assert cfg["password"] == "abcdefghijklmnop"
+    assert cfg["from_email"] == "render.sender@gmail.com"
+    assert cfg["use_tls"] is True
+    assert cfg["ready"] is True
+    assert diag["password_configured"] is True
+    assert diag["password_length"] == 16
+    assert "abcdefghijklmnop" not in str(diag)
+
+    # 2. Verify STARTTLS on port 587 + normalized password passed to server.login()
+    client = app.test_client()
+    app.config.update(
+        SMTP_HOST="smtp.gmail.com",
+        SMTP_PORT=587,
+        SMTP_USERNAME="render.sender@gmail.com",
+        SMTP_PASSWORD="abcd efgh ijkl mnop",
+        SMTP_FROM_EMAIL="noreply@agenticeventplanner.local",
+        SMTP_USE_TLS=True,
+    )
+
+    smtp_calls = []
+    sent_messages = []
+
+    class RecordingSMTP:
+        def __init__(self, host, port, timeout=20):
+            smtp_calls.append(("connect", host, port))
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def ehlo(self):
+            smtp_calls.append(("ehlo",))
+            return (250, b"ok")
+        def starttls(self, context=None):
+            smtp_calls.append(("starttls", context is not None))
+            return (220, b"Ready to start TLS")
+        def login(self, user, pwd):
+            smtp_calls.append(("login", user, pwd))
+            return (235, b"Accepted")
+        def send_message(self, msg):
+            sent_messages.append(msg)
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", RecordingSMTP)
+    capsys.readouterr()
+
+    ok_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "student@gmail.com"})
+    assert ok_resp.status_code == 200
+    ok_json = ok_resp.get_json()
+    assert ok_json["success"] is True
+    assert smtp_calls == [
+        ("connect", "smtp.gmail.com", 587),
+        ("ehlo",),
+        ("starttls", True),
+        ("ehlo",),
+        ("login", "render.sender@gmail.com", "abcdefghijklmnop"),
+    ]
+    assert "render.sender@gmail.com" in sent_messages[0]["From"]
+    plain_body = sent_messages[0].get_body(preferencelist=("plain",)).get_content()
+    actual_otp = re.search(r"OTP\) is:\s*(\d{6})", plain_body).group(1)
+
+    captured_ok = capsys.readouterr()
+    assert "[SMTP OTP SENT]" in captured_ok.out
+    assert "abcdefghijklmnop" not in captured_ok.out
+    assert "abcd efgh ijkl mnop" not in captured_ok.out
+    assert actual_otp not in captured_ok.out
+
+    # 3. Verify SMTPAuthenticationError logs exact exception type & safe message while NEVER printing password or OTP
+    class AuthFailSMTP(RecordingSMTP):
+        def login(self, user, pwd):
+            raise smtplib.SMTPAuthenticationError(
+                535,
+                f"5.7.8 Username and Password not accepted (echo {pwd})".encode("utf-8"),
+            )
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", AuthFailSMTP)
+    auth_fail = client.post("/api/auth/otp/email/send-inline", json={"email": "otheruser@gmail.com"})
+    assert auth_fail.status_code == 502
+    fail_json = auth_fail.get_json()
+    assert fail_json["success"] is False
+    assert fail_json["error_code"] == "smtp_auth_failed"
+    assert "Gmail App Password" in fail_json["error"]
+
+    captured_err = capsys.readouterr()
+    assert "SMTPAuthenticationError" in captured_err.err
+    assert "code=535" in captured_err.err
+    assert "5.7.8 Username and Password not accepted" in captured_err.err
+    assert "abcdefghijklmnop" not in captured_err.err
+    assert "[REDACTED]" in captured_err.err
+
+    # 4. Verify TimeoutError returns 504 with clear message and safe Render log
+    class TimeoutSMTP:
+        def __init__(self, host, port, timeout=20):
+            raise TimeoutError("timed out connecting to smtp.gmail.com")
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", TimeoutSMTP)
+    to_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "timeoutuser@gmail.com"})
+    assert to_resp.status_code == 504
+    assert to_resp.get_json()["error_code"] == "smtp_timeout"
+    captured_to = capsys.readouterr()
+    assert "exception=TimeoutError" in captured_to.err
+    assert "abcdefghijklmnop" not in captured_to.err
+
+
+
 
 
 

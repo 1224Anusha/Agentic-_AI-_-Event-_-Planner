@@ -22,6 +22,7 @@ def create_app(config_class=Config) -> Flask:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    app.logger.setLevel(logging.INFO)
 
     db.init_app(app)
     login_manager.init_app(app)
@@ -115,4 +116,23 @@ def create_app(config_class=Config) -> Flask:
         return jsonify({"error": "Internal server error."}), 500
 
     init_db(app)
+
+    if not app.config.get("TESTING"):
+        try:
+            with app.app_context():
+                from backend.services.config_service import get_safe_smtp_diagnostics
+
+                smtp_diag = get_safe_smtp_diagnostics()
+                startup_msg = (
+                    f"[SMTP CONFIG STARTUP] ready={smtp_diag['ready']} host={smtp_diag['host']} "
+                    f"port={smtp_diag['port']} starttls={smtp_diag['use_tls']} "
+                    f"user={smtp_diag['username_masked']} from={smtp_diag['from_email_masked']} "
+                    f"pw_set={smtp_diag['password_configured']} pw_len={smtp_diag['password_length']} "
+                    f"missing={smtp_diag['missing']} source={smtp_diag['source']}"
+                )
+                app.logger.info(startup_msg)
+                print(startup_msg, flush=True)
+        except Exception as exc:
+            app.logger.warning("[SMTP CONFIG STARTUP] Diagnostic check failed: %s", type(exc).__name__)
+
     return app

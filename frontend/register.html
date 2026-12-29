@@ -401,6 +401,7 @@
       const email = emailInputEl.value.trim().toLowerCase();
       inlineOtpError.classList.add("d-none");
       regError.classList.add("d-none");
+      regSuccess.classList.add("d-none");
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         regError.textContent = "Please enter a valid Gmail / email address before requesting OTP.";
         regError.classList.remove("d-none");
@@ -414,23 +415,25 @@
           body: JSON.stringify({ email }),
         });
         inlineOtpBox.classList.remove("d-none");
-        inlineOtpHint.textContent = res.message;
+        inlineOtpHint.textContent = res.message || "Verification OTP sent to your email.";
         sendEmailVerifyBtn.textContent = "OTP Sent";
         document.getElementById("inlineEmailOtpInput").focus();
         const ch = res.challenge || {};
         startCooldown(resendInlineOtpBtn, ch.resend_in_seconds || 60, (id) => { emailCooldownTimer = id; }, emailCooldownTimer);
         startExpiryCountdown(emailExpiryBadge, ch.expires_in_seconds || 300, (id) => { emailExpiryTimer = id; }, emailExpiryTimer);
-        showToast(res.message, "info");
+        showToast(res.message || "Verification OTP sent to your email.", "success");
       } catch (err) {
+        const errMsg = (err && err.message) ? err.message : "Failed to send verification email OTP. Please try again.";
         sendEmailVerifyBtn.disabled = false;
         sendEmailVerifyBtn.textContent = "Send OTP";
         if (!inlineOtpBox.classList.contains("d-none")) {
-          inlineOtpError.textContent = err.message;
+          inlineOtpError.textContent = errMsg;
           inlineOtpError.classList.remove("d-none");
         } else {
-          regError.textContent = err.message;
+          regError.textContent = errMsg;
           regError.classList.remove("d-none");
         }
+        showToast(errMsg, "error");
       }
     }
 
