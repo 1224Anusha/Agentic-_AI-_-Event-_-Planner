@@ -298,21 +298,34 @@ def register():
 
 @auth_bp.post("/otp/email/send-inline")
 def send_inline_email_otp():
-    """Send real 6-digit Email OTP directly via SMTP when user clicks Verify next to Email Address."""
+    """Send real 6-digit Email OTP directly via HTTPS Email API or Gmail SMTP when user clicks Send OTP."""
+    import sys
+
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
     if not EMAIL_RE.match(email):
-        return jsonify({"error": "Please enter a valid email address first."}), 400
+        return jsonify({"success": False, "error": "Please enter a valid email address first."}), 400
 
     existing = User.query.filter_by(email=email, is_verified=True).first()
     if existing:
-        return jsonify({"error": "This email is already registered and verified. Please sign in instead."}), 409
+        return jsonify({"success": False, "error": "This email is already registered and verified. Please sign in instead."}), 409
 
     supa = SupabaseAuthService()
     try:
         ch = supa.send_inline_smtp_email_otp(email=email, ip_address=_client_ip())
     except AuthServiceError as exc:
         return _auth_err_response(exc)
+    except Exception as exc:
+        db.session.rollback()
+        err_name = type(exc).__name__
+        print(f"[EMAIL OTP UNHANDLED ERROR] exception={err_name} email={mask_email(email)}", file=sys.stderr, flush=True)
+        return jsonify(
+            {
+                "success": False,
+                "error": f"Unable to send verification email ({err_name}). Check Render server logs for details.",
+                "error_code": "email_otp_internal_error",
+            }
+        ), 500
 
     session.pop("inline_verified_email", None)
     return jsonify(

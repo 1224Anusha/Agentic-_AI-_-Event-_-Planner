@@ -27,33 +27,31 @@ _REAL_SMTP_CLASS = smtplib.SMTP
 
 
 class _IPv4FirstSMTP(smtplib.SMTP):
-    """smtplib.SMTP subclass that tries IPv4 (AF_INET) first to avoid IPv6 Errno 101 on Linux/Render containers."""
+    """smtplib.SMTP subclass that connects via IPv4 quickly (bounded timeout) to avoid IPv6 Errno 101 and Gunicorn 30s kills."""
 
     def _get_socket(self, host, port, timeout):
         if timeout is not None and not timeout:
             raise ValueError("Non-blocking socket (timeout=0) is not supported")
+        connect_timeout = min(float(timeout), 8.0) if timeout is not None else 8.0
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            return super()._get_socket(host, port, connect_timeout)
         last_err: Optional[OSError] = None
-        try:
-            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-        except OSError:
-            infos = []
-        for family, socktype, proto, _, sockaddr in infos:
+        # Try at most the first 2 IPv4 endpoints with a short per-attempt timeout so total time stays well below Gunicorn's 30s limit
+        per_try = max(3.0, connect_timeout / min(len(infos), 2))
+        for family, socktype, proto, _, sockaddr in infos[:2]:
             sock = None
             try:
                 sock = socket.socket(family, socktype, proto)
-                if timeout is not None:
-                    sock.settimeout(timeout)
+                sock.settimeout(per_try)
                 sock.connect(sockaddr)
+                sock.settimeout(timeout)
                 return sock
             except OSError as exc:
                 last_err = exc
                 if sock is not None:
                     sock.close()
-        # Fallback to default dual-stack resolution if IPv4 failed
-        try:
-            return super()._get_socket(host, port, timeout)
-        except OSError as exc:
-            raise last_err or exc
+        raise last_err or TimeoutError(f"Timed out connecting to {host}:{port}")
 
 
 def _redact_secrets(text: str, secrets_to_redact: Optional[List[str]] = None) -> str:
@@ -253,9 +251,9 @@ class SupabaseAuthService:
         ip_address: str,
     ) -> OtpChallenge:
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
 
         self._supersede_active_challenges(channel, target, purpose)
         ch = OtpChallenge(
@@ -815,6 +813,15 @@ class SupabaseAuthService:
         """Send Email OTP over HTTPS (port 443) via Brevo, Resend, or Google Apps Script webhook."""
         provider = smtp_cfg["https_provider"]
         from_email = smtp_cfg["from_email"] or smtp_cfg["username"] or "noreply@agenticeventplanner.app"
+        if provider == "resend":
+            resend_from = smtp_cfg.get("resend_from_email", "")
+            if resend_from:
+                from_email = resend_from
+            else:
+                # Resend rejects unverified free webmail domains like @gmail.com; default to onboarding@resend.dev unless custom domain verified
+                domain = from_email.split("@", 1)[-1].lower() if "@" in from_email else ""
+                if (not domain) or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
+                    from_email = "onboarding@resend.dev"
         masked_recipient = mask_email(to_email)
         secrets_to_redact = [
             otp_code,
@@ -901,12 +908,24 @@ class SupabaseAuthService:
             )
             log_auth_audit("inline_email_otp_send", "https_email_rejected", "email", to_email, None, ip_address, f"{provider}:{resp.status_code}")
             raise AuthServiceError(
-                f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}). Check your API key and verified sender email.",
+                f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}",
                 status_code=502,
                 extra={"error_code": "https_email_rejected"},
             )
 
         if provider == "gmail_webhook":
+            ctype = str(getattr(resp, "headers", {}).get("Content-Type", "") or "").lower()
+            text_preview = str(getattr(resp, "text", "") or "").lstrip()[:200].lower()
+            if "text/html" in ctype or text_preview.startswith("<!doctype html") or text_preview.startswith("<html"):
+                _log_render_smtp(
+                    "error",
+                    "[EMAIL OTP HTTPS ERROR] provider=gmail_webhook returned HTML instead of JSON (check Apps Script deployment access = Anyone)",
+                )
+                raise AuthServiceError(
+                    "Gmail Apps Script webhook returned HTML instead of JSON. In Google Apps Script, deploy as Web App with 'Who has access: Anyone' and paste the /exec URL into GMAIL_WEBHOOK_URL.",
+                    status_code=502,
+                    extra={"error_code": "https_email_rejected"},
+                )
             try:
                 body = resp.json() if resp.content else {}
                 if isinstance(body, dict) and body.get("ok") is False:
@@ -943,9 +962,9 @@ class SupabaseAuthService:
 
         otp_code = f"{secrets.randbelow(900000) + 100000}"
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
         challenge_uid = uuid.uuid4().hex
         otp_digest = self._inline_otp_digest(challenge_uid, otp_code)
 
@@ -1010,14 +1029,15 @@ class SupabaseAuthService:
 
             ssl_context = ssl.create_default_context()
             smtp_cls = _IPv4FirstSMTP if smtplib.SMTP is _REAL_SMTP_CLASS else smtplib.SMTP
+            smtp_timeout = 8
             try:
                 if port == 465 and not use_tls:
-                    with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl_context) as server:
+                    with smtplib.SMTP_SSL(host, port, timeout=smtp_timeout, context=ssl_context) as server:
                         server.ehlo()
                         server.login(username, password)
                         server.send_message(msg)
                 else:
-                    with smtp_cls(host, port, timeout=20) as server:
+                    with smtp_cls(host, port, timeout=smtp_timeout) as server:
                         server.ehlo()
                         if use_tls or port == 587:
                             try:
@@ -1261,9 +1281,9 @@ class SupabaseAuthService:
         verify_svc = str(current_app.config.get("TWILIO_VERIFY_SERVICE_SID", "")).strip()
 
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
         challenge_uid = uuid.uuid4().hex
 
         if verify_svc:

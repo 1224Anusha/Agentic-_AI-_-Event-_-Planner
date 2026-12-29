@@ -38,6 +38,7 @@ SMTP_ENV_KEYS = (
     "SMTP_USE_TLS",
     "BREVO_API_KEY",
     "RESEND_API_KEY",
+    "RESEND_FROM_EMAIL",
     "GMAIL_WEBHOOK_URL",
     "GMAIL_WEBHOOK_SECRET",
 )
@@ -114,6 +115,9 @@ def sync_env_to_config() -> None:
                     cleaned = cleaned[: -len(suf)].rstrip("/")
         if k == "SMTP_PORT":
             current_app.config[k] = _parse_smtp_port(cleaned, default=587)
+        elif k in ("OTP_EXPIRY_SECONDS", "OTP_RESEND_COOLDOWN_SECONDS", "OTP_MAX_ATTEMPTS", "OTP_RATE_LIMIT_PER_HOUR"):
+            if cleaned.isdigit() and int(cleaned) > 0:
+                current_app.config[k] = int(cleaned)
         elif k == "SMTP_USE_TLS":
             current_app.config[k] = (cleaned or "True").lower() in ("true", "1", "yes")
         elif k == "SMTP_PASSWORD":
@@ -158,6 +162,7 @@ def get_smtp_config() -> Dict[str, Any]:
 
     brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
     resend_api_key = sanitize_env_value(current_app.config.get("RESEND_API_KEY", ""))
+    resend_from_email = sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
     gmail_webhook_url = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_URL", ""))
     gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
 
@@ -187,6 +192,7 @@ def get_smtp_config() -> Dict[str, Any]:
         "use_tls": use_tls,
         "brevo_api_key": brevo_api_key,
         "resend_api_key": resend_api_key,
+        "resend_from_email": resend_from_email,
         "gmail_webhook_url": gmail_webhook_url,
         "gmail_webhook_secret": gmail_webhook_secret,
         "https_provider": https_provider,

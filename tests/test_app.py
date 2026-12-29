@@ -3503,6 +3503,23 @@ def test_render_free_tier_https_email_otp_providers_and_errno101_guidance(app, m
         json={"email": "webhook.student@gmail.com", "otp": wh_otp},
     ).status_code == 200
 
+    # 4. Resend HTTPS API automatically uses onboarding@resend.dev when SMTP_FROM_EMAIL is @gmail.com
+    app.config.update(
+        GMAIL_WEBHOOK_URL="",
+        RESEND_API_KEY="re_test_secret_key_9999",
+        RESEND_FROM_EMAIL="",
+        SMTP_FROM_EMAIL="pallapuanusha21@gmail.com",
+    )
+    rs_resp = client.post("/api/auth/otp/email/send-inline", json={"email": "resend.student@gmail.com"})
+    assert rs_resp.status_code == 200
+    assert https_requests[-1][0] == "https://api.resend.com/emails"
+    assert "onboarding@resend.dev" in https_requests[-1][2]["from"]
+    rs_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["text"]).group(1)
+    assert client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "resend.student@gmail.com", "otp": rs_otp},
+    ).status_code == 200
+
 
 
 

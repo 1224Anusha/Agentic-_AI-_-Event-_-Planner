@@ -81,6 +81,7 @@ class Config:
     # Optional HTTPS Email API Providers (Port 443 — bypasses Render Free Tier SMTP 587/465 block)
     BREVO_API_KEY = _clean_env_str("BREVO_API_KEY", "")
     RESEND_API_KEY = _clean_env_str("RESEND_API_KEY", "")
+    RESEND_FROM_EMAIL = _clean_env_str("RESEND_FROM_EMAIL", "")
     GMAIL_WEBHOOK_URL = _clean_env_str("GMAIL_WEBHOOK_URL", "")
     GMAIL_WEBHOOK_SECRET = _clean_env_str("GMAIL_WEBHOOK_SECRET", "")
 
@@ -141,6 +142,7 @@ class TestConfig(Config):
     SMTP_FROM_EMAIL = ""
     BREVO_API_KEY = ""
     RESEND_API_KEY = ""
+    RESEND_FROM_EMAIL = ""
     GMAIL_WEBHOOK_URL = ""
     GMAIL_WEBHOOK_SECRET = ""
     TWILIO_ACCOUNT_SID = ""
