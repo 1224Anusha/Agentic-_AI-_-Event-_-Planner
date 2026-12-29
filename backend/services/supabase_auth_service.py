@@ -4,6 +4,7 @@ from email.message import EmailMessage
 import hashlib
 import hmac
 import logging
+import os
 import secrets
 import smtplib
 import socket
@@ -22,6 +23,35 @@ from backend.services.config_service import get_provider_readiness, get_safe_smt
 from backend.utils.helpers import mask_email, mask_phone
 
 logger = logging.getLogger(__name__)
+_REAL_SMTP_CLASS = smtplib.SMTP
+
+
+class _IPv4FirstSMTP(smtplib.SMTP):
+    """smtplib.SMTP subclass that connects via IPv4 quickly (bounded timeout) to avoid IPv6 Errno 101 and Gunicorn 30s kills."""
+
+    def _get_socket(self, host, port, timeout):
+        if timeout is not None and not timeout:
+            raise ValueError("Non-blocking socket (timeout=0) is not supported")
+        connect_timeout = min(float(timeout), 8.0) if timeout is not None else 8.0
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            return super()._get_socket(host, port, connect_timeout)
+        last_err: Optional[OSError] = None
+        # Try at most the first 2 IPv4 endpoints with a short per-attempt timeout so total time stays well below Gunicorn's 30s limit
+        per_try = max(3.0, connect_timeout / min(len(infos), 2))
+        for family, socktype, proto, _, sockaddr in infos[:2]:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(per_try)
+                sock.connect(sockaddr)
+                sock.settimeout(timeout)
+                return sock
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+        raise last_err or TimeoutError(f"Timed out connecting to {host}:{port}")
 
 
 def _redact_secrets(text: str, secrets_to_redact: Optional[List[str]] = None) -> str:
@@ -221,9 +251,9 @@ class SupabaseAuthService:
         ip_address: str,
     ) -> OtpChallenge:
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
 
         self._supersede_active_challenges(channel, target, purpose)
         ch = OtpChallenge(
@@ -770,20 +800,181 @@ class SupabaseAuthService:
         secret = str(current_app.config.get("SECRET_KEY", "otp-key")).encode("utf-8")
         return hmac.new(secret, f"inline:{challenge_uid}:{otp_code}".encode("utf-8"), hashlib.sha256).hexdigest()
 
+    def _send_otp_via_https_provider(
+        self,
+        smtp_cfg: Dict[str, Any],
+        to_email: str,
+        subject: str,
+        text_body: str,
+        html_body: str,
+        otp_code: str,
+        ip_address: str = "",
+    ) -> str:
+        """Send Email OTP over HTTPS (port 443) via Resend API (primary), Brevo, or Gmail Apps Script webhook."""
+        provider = smtp_cfg["https_provider"]
+        from_email = smtp_cfg.get("email_from") or smtp_cfg["from_email"] or smtp_cfg["username"] or "onboarding@resend.dev"
+        resend_from_header = ""
+        if provider == "resend":
+            raw_from = (smtp_cfg.get("email_from") or smtp_cfg.get("resend_from_email") or "").strip()
+            if raw_from:
+                # Extract bare address if formatted as "Display Name <addr@domain.com>"
+                bare_addr = raw_from
+                if "<" in raw_from and ">" in raw_from:
+                    bare_addr = raw_from.split("<", 1)[1].split(">", 1)[0].strip()
+                domain = bare_addr.split("@", 1)[-1].lower() if "@" in bare_addr else ""
+                if (not domain) or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
+                    from_email = "onboarding@resend.dev"
+                    resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
+                elif "<" in raw_from and ">" in raw_from:
+                    from_email = bare_addr
+                    resend_from_header = raw_from
+                else:
+                    from_email = bare_addr
+                    resend_from_header = f"Agentic AI Event Planner <{bare_addr}>"
+            else:
+                from_email = "onboarding@resend.dev"
+                resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
+        masked_recipient = mask_email(to_email)
+        secrets_to_redact = [
+            otp_code,
+            smtp_cfg.get("brevo_api_key", ""),
+            smtp_cfg.get("resend_api_key", ""),
+            smtp_cfg.get("gmail_webhook_secret", ""),
+        ]
+
+        _log_render_smtp(
+            "info",
+            f"[EMAIL OTP HTTPS SEND] provider={provider} from={mask_email(from_email)} to={masked_recipient}",
+        )
+
+        try:
+            if provider == "resend":
+                resp = requests.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {smtp_cfg['resend_api_key']}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": resend_from_header,
+                        "to": [to_email],
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                    },
+                    timeout=15,
+                )
+            elif provider == "brevo":
+                resp = requests.post(
+                    "https://api.brevo.com/v3/smtp/email",
+                    headers={
+                        "api-key": smtp_cfg["brevo_api_key"],
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    json={
+                        "sender": {"name": "Agentic AI Event Planner", "email": from_email},
+                        "to": [{"email": to_email}],
+                        "subject": subject,
+                        "textContent": text_body,
+                        "htmlContent": html_body,
+                    },
+                    timeout=15,
+                )
+            elif provider == "gmail_webhook":
+                payload: Dict[str, Any] = {
+                    "to": to_email,
+                    "subject": subject,
+                    "text": text_body,
+                    "html": html_body,
+                }
+                if smtp_cfg.get("gmail_webhook_secret"):
+                    payload["secret"] = smtp_cfg["gmail_webhook_secret"]
+                resp = requests.post(
+                    smtp_cfg["gmail_webhook_url"],
+                    json=payload,
+                    timeout=15,
+                )
+            else:
+                raise AuthServiceError("Unsupported HTTPS email provider configured.", status_code=500)
+        except requests.RequestException as exc:
+            exc_name = type(exc).__name__
+            safe_detail = _redact_secrets(str(exc), secrets_to_redact)
+            _log_render_smtp(
+                "error",
+                f"[EMAIL OTP HTTPS ERROR] provider={provider} exception={exc_name} to={masked_recipient} message={safe_detail}",
+            )
+            log_auth_audit("inline_email_otp_send", "https_email_error", "email", to_email, None, ip_address, exc_name)
+            raise AuthServiceError(
+                "Unable to reach the email delivery service over HTTPS. Please try again shortly.",
+                status_code=502,
+                extra={"error_code": "email_service_unreachable", "provider": provider},
+            )
+
+        if resp.status_code not in (200, 201, 202):
+            raw_err = self._extract_error(resp, f"{provider.upper()} API rejected the email request (HTTP {resp.status_code}).")
+            safe_detail = _redact_secrets(raw_err, secrets_to_redact)
+            _log_render_smtp(
+                "error",
+                f"[EMAIL OTP HTTPS ERROR] provider={provider} status={resp.status_code} to={masked_recipient} message={safe_detail}",
+            )
+            log_auth_audit("inline_email_otp_send", "https_email_rejected", "email", to_email, None, ip_address, f"{provider}:{resp.status_code}")
+            if provider == "resend":
+                if resp.status_code == 401:
+                    user_msg = "Resend API authentication failed. Please check RESEND_API_KEY in server environment variables."
+                elif resp.status_code == 429:
+                    user_msg = "Email delivery rate limit reached on Resend. Please wait a moment and try again."
+                else:
+                    user_msg = f"Resend email delivery failed: {safe_detail}"
+            else:
+                user_msg = f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}"
+            raise AuthServiceError(
+                user_msg,
+                status_code=429 if resp.status_code == 429 else 502,
+                extra={"error_code": "email_provider_rejected", "provider": provider},
+            )
+
+        if provider == "gmail_webhook":
+            ctype = str(getattr(resp, "headers", {}).get("Content-Type", "") or "").lower()
+            text_preview = str(getattr(resp, "text", "") or "").lstrip()[:200].lower()
+            if "text/html" in ctype or text_preview.startswith("<!doctype html") or text_preview.startswith("<html"):
+                _log_render_smtp(
+                    "error",
+                    "[EMAIL OTP HTTPS ERROR] provider=gmail_webhook returned HTML instead of JSON (check Apps Script deployment access = Anyone)",
+                )
+                raise AuthServiceError(
+                    "Gmail Apps Script webhook returned HTML instead of JSON. In Google Apps Script, deploy as Web App with 'Who has access: Anyone' and paste the /exec URL into GMAIL_WEBHOOK_URL.",
+                    status_code=502,
+                    extra={"error_code": "https_email_rejected"},
+                )
+            try:
+                body = resp.json() if resp.content else {}
+                if isinstance(body, dict) and body.get("ok") is False:
+                    err_msg = _redact_secrets(str(body.get("error") or "Webhook rejected email."), secrets_to_redact)
+                    _log_render_smtp("error", f"[EMAIL OTP HTTPS ERROR] provider=gmail_webhook message={err_msg}")
+                    raise AuthServiceError(f"Gmail webhook error: {err_msg}", status_code=502, extra={"error_code": "https_email_rejected"})
+            except ValueError:
+                pass
+
+        _log_render_smtp(
+            "info",
+            f"[EMAIL OTP HTTPS SENT] provider={provider} status={resp.status_code} to={masked_recipient}",
+        )
+        return f"https_{provider}"
+
     def send_inline_smtp_email_otp(self, email: str, ip_address: str = "") -> OtpChallenge:
-        """Generate CSPRNG 6-digit OTP, send via Gmail SMTP STARTTLS (port 587), and store only HMAC digest."""
+        """Generate CSPRNG 6-digit OTP, send via HTTPS Email API (Render Free Tier) or Gmail SMTP STARTTLS (587)."""
         smtp_cfg = get_smtp_config()
         if not smtp_cfg["ready"]:
             diag = get_safe_smtp_diagnostics()
             _log_render_smtp(
                 "error",
-                f"[SMTP OTP CONFIG ERROR] Missing required env vars={smtp_cfg['missing']} "
-                f"host={diag['host']} port={diag['port']} user={diag['username_masked']} "
-                f"pw_set={diag['password_configured']} source={diag['source']}",
+                f"[EMAIL OTP CONFIG ERROR] Missing required env vars={smtp_cfg['missing']} "
+                f"provider={diag['email_provider']} resend_configured={diag['resend_configured']} "
+                f"email_from={diag['email_from_masked']} source={diag['source']}",
             )
             raise ProviderNotConfiguredError(
-                "Email OTP SMTP service is not fully configured on this server. "
-                f"Missing environment variable(s): {', '.join(smtp_cfg['missing'])}.",
+                "Email OTP service is currently unavailable. Configure RESEND_API_KEY and EMAIL_FROM in server environment variables.",
                 missing_services=smtp_cfg["missing"],
             )
 
@@ -791,9 +982,9 @@ class SupabaseAuthService:
 
         otp_code = f"{secrets.randbelow(900000) + 100000}"
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
         challenge_uid = uuid.uuid4().hex
         otp_digest = self._inline_otp_digest(challenge_uid, otp_code)
 
@@ -803,24 +994,19 @@ class SupabaseAuthService:
         password = smtp_cfg["password"]
         from_email = smtp_cfg["from_email"] or username
         use_tls = smtp_cfg["use_tls"]
-        masked_user = mask_email(username)
+        masked_user = mask_email(username) if username else "(unset)"
         masked_recipient = mask_email(email)
         secrets_to_redact = [password, otp_code]
 
-        msg = EmailMessage()
-        msg["Subject"] = "Agentic AI Event Planner — Email Verification Code (OTP)"
-        msg["From"] = f"Agentic AI Event Planner <{from_email}>"
-        msg["Reply-To"] = from_email
-        msg["To"] = email
-        msg.set_content(
+        subject = "Agentic AI Event Planner — Email Verification Code (OTP)"
+        plain_body = (
             f"Agentic AI Event Planner\n\n"
             f"Your Email Verification Code (OTP) is: {otp_code}\n\n"
             f"Expiration Notice: This code is valid for {max(1, expiry_sec // 60)} minutes.\n"
             f"Security Notice: Never share this verification code with anyone. "
             f"If you did not request account verification, please ignore this email.\n"
         )
-        msg.add_alternative(
-            f"""
+        html_body = f"""
             <div style="font-family:Arial,sans-serif;max-width:540px;margin:auto;padding:24px;background:#080D1B;color:#F8FAFC;border-radius:12px;">
               <h2 style="color:#00C2FF;margin-top:0;">Agentic AI Event Planner</h2>
               <p>Use the verification code below to confirm your email address:</p>
@@ -832,161 +1018,182 @@ class SupabaseAuthService:
                 <strong>Security Notice:</strong> Never share this code with anyone.
               </p>
             </div>
-            """,
-            subtype="html",
-        )
+            """
 
-        _log_render_smtp(
-            "info",
-            f"[SMTP OTP SEND] Connecting host={host} port={port} starttls={bool(use_tls or port == 587)} "
-            f"user={masked_user} from={mask_email(from_email)} to={masked_recipient} "
-            f"pw_len={len(password)} source={smtp_cfg['source']}",
-        )
+        delivery_status = "sent_via_smtp"
+        if smtp_cfg["https_provider"]:
+            delivery_status = self._send_otp_via_https_provider(
+                smtp_cfg=smtp_cfg,
+                to_email=email,
+                subject=subject,
+                text_body=plain_body,
+                html_body=html_body,
+                otp_code=otp_code,
+                ip_address=ip_address,
+            )
+        else:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = f"Agentic AI Event Planner <{from_email}>"
+            msg["Reply-To"] = from_email
+            msg["To"] = email
+            msg.set_content(plain_body)
+            msg.add_alternative(html_body, subtype="html")
 
-        ssl_context = ssl.create_default_context()
-        try:
-            if port == 465 and not use_tls:
-                with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl_context) as server:
-                    server.ehlo()
-                    server.login(username, password)
-                    server.send_message(msg)
-            else:
-                with smtplib.SMTP(host, port, timeout=20) as server:
-                    server.ehlo()
-                    if use_tls or port == 587:
-                        try:
-                            server.starttls(context=ssl_context)
-                        except TypeError:
-                            server.starttls()
+            _log_render_smtp(
+                "info",
+                f"[SMTP OTP SEND] Connecting host={host} port={port} starttls={bool(use_tls or port == 587)} "
+                f"user={masked_user} from={mask_email(from_email)} to={masked_recipient} "
+                f"pw_len={len(password)} source={smtp_cfg['source']}",
+            )
+
+            ssl_context = ssl.create_default_context()
+            smtp_cls = _IPv4FirstSMTP if smtplib.SMTP is _REAL_SMTP_CLASS else smtplib.SMTP
+            smtp_timeout = 8
+            try:
+                if port == 465 and not use_tls:
+                    with smtplib.SMTP_SSL(host, port, timeout=smtp_timeout, context=ssl_context) as server:
                         server.ehlo()
-                    server.login(username, password)
-                    server.send_message(msg)
-        except smtplib.SMTPAuthenticationError as exc:
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            smtp_code = getattr(exc, "smtp_code", 535)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception=SMTPAuthenticationError code={smtp_code} "
-                f"host={host} port={port} user={masked_user} pw_len={len(password)} "
-                f"message={safe_detail}",
-            )
-            log_auth_audit(
-                "inline_email_otp_send",
-                "smtp_auth_error",
-                "email",
-                email,
-                None,
-                ip_address,
-                f"SMTPAuthenticationError ({smtp_code})",
-            )
-            raise AuthServiceError(
-                "Gmail SMTP authentication failed. Please verify SMTP_USERNAME and ensure SMTP_PASSWORD "
-                "is a valid 16-character Gmail App Password with 2-Step Verification enabled.",
-                status_code=502,
-                extra={"error_code": "smtp_auth_failed"},
-            )
-        except smtplib.SMTPRecipientsRefused as exc:
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception=SMTPRecipientsRefused host={host} port={port} "
-                f"to={masked_recipient} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_recipient_refused", "email", email, None, ip_address, "SMTPRecipientsRefused")
-            raise AuthServiceError(
-                "The recipient email address was rejected by the mail server. Please check your email address and try again.",
-                status_code=400,
-                extra={"error_code": "smtp_recipient_refused"},
-            )
-        except smtplib.SMTPSenderRefused as exc:
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            smtp_code = getattr(exc, "smtp_code", "")
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception=SMTPSenderRefused code={smtp_code} host={host} port={port} "
-                f"from={mask_email(from_email)} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_sender_refused", "email", email, None, ip_address, f"SMTPSenderRefused ({smtp_code})")
-            raise AuthServiceError(
-                "Gmail SMTP rejected the sender address. Ensure SMTP_FROM_EMAIL matches SMTP_USERNAME.",
-                status_code=502,
-                extra={"error_code": "smtp_sender_refused"},
-            )
-        except (
-            smtplib.SMTPConnectError,
-            smtplib.SMTPServerDisconnected,
-            smtplib.SMTPHeloError,
-            smtplib.SMTPNotSupportedError,
-        ) as exc:
-            exc_name = type(exc).__name__
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                f"user={masked_user} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_connect_error", "email", email, None, ip_address, exc_name)
-            raise AuthServiceError(
-                "Could not establish a secure STARTTLS connection to the Gmail SMTP server. Please try again shortly.",
-                status_code=502,
-                extra={"error_code": "smtp_connection_failed"},
-            )
-        except smtplib.SMTPException as exc:
-            exc_name = type(exc).__name__
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                f"user={masked_user} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_error", "email", email, None, ip_address, exc_name)
-            raise AuthServiceError(
-                "Email delivery failed due to an SMTP server error. Please try again shortly.",
-                status_code=502,
-                extra={"error_code": "smtp_error"},
-            )
-        except (TimeoutError, socket.timeout) as exc:
-            exc_name = type(exc).__name__
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                f"user={masked_user} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_timeout", "email", email, None, ip_address, exc_name)
-            raise AuthServiceError(
-                "Connection to Gmail SMTP server timed out on port 587. Please retry in a moment.",
-                status_code=504,
-                extra={"error_code": "smtp_timeout"},
-            )
-        except OSError as exc:
-            exc_name = type(exc).__name__
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                f"user={masked_user} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_network_error", "email", email, None, ip_address, exc_name)
-            raise AuthServiceError(
-                "Network error connecting to Gmail SMTP server (smtp.gmail.com:587). Please try again shortly.",
-                status_code=502,
-                extra={"error_code": "smtp_network_error"},
-            )
-        except Exception as exc:
-            exc_name = type(exc).__name__
-            safe_detail = _decode_smtp_error(exc, secrets_to_redact)
-            _log_render_smtp(
-                "error",
-                f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
-                f"user={masked_user} message={safe_detail}",
-            )
-            log_auth_audit("inline_email_otp_send", "smtp_error", "email", email, None, ip_address, exc_name)
-            raise AuthServiceError(
-                "Unable to send verification email via SMTP. Check server logs and SMTP configuration.",
-                status_code=502,
-                extra={"error_code": "smtp_unexpected_error"},
-            )
+                        server.login(username, password)
+                        server.send_message(msg)
+                else:
+                    with smtp_cls(host, port, timeout=smtp_timeout) as server:
+                        server.ehlo()
+                        if use_tls or port == 587:
+                            try:
+                                server.starttls(context=ssl_context)
+                            except TypeError:
+                                server.starttls()
+                            server.ehlo()
+                        server.login(username, password)
+                        server.send_message(msg)
+            except smtplib.SMTPAuthenticationError as exc:
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                smtp_code = getattr(exc, "smtp_code", 535)
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception=SMTPAuthenticationError code={smtp_code} "
+                    f"host={host} port={port} user={masked_user} pw_len={len(password)} "
+                    f"message={safe_detail}",
+                )
+                log_auth_audit(
+                    "inline_email_otp_send",
+                    "smtp_auth_error",
+                    "email",
+                    email,
+                    None,
+                    ip_address,
+                    f"SMTPAuthenticationError ({smtp_code})",
+                )
+                raise AuthServiceError(
+                    "Gmail SMTP authentication failed. Please verify SMTP_USERNAME and ensure SMTP_PASSWORD "
+                    "is a valid 16-character Gmail App Password with 2-Step Verification enabled.",
+                    status_code=502,
+                    extra={"error_code": "smtp_auth_failed"},
+                )
+            except smtplib.SMTPRecipientsRefused as exc:
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception=SMTPRecipientsRefused host={host} port={port} "
+                    f"to={masked_recipient} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "smtp_recipient_refused", "email", email, None, ip_address, "SMTPRecipientsRefused")
+                raise AuthServiceError(
+                    "The recipient email address was rejected by the mail server. Please check your email address and try again.",
+                    status_code=400,
+                    extra={"error_code": "smtp_recipient_refused"},
+                )
+            except smtplib.SMTPSenderRefused as exc:
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                smtp_code = getattr(exc, "smtp_code", "")
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception=SMTPSenderRefused code={smtp_code} host={host} port={port} "
+                    f"from={mask_email(from_email)} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "smtp_sender_refused", "email", email, None, ip_address, f"SMTPSenderRefused ({smtp_code})")
+                raise AuthServiceError(
+                    "Gmail SMTP rejected the sender address. Ensure SMTP_FROM_EMAIL matches SMTP_USERNAME.",
+                    status_code=502,
+                    extra={"error_code": "smtp_sender_refused"},
+                )
+            except (
+                smtplib.SMTPConnectError,
+                smtplib.SMTPServerDisconnected,
+                smtplib.SMTPHeloError,
+                smtplib.SMTPNotSupportedError,
+            ) as exc:
+                exc_name = type(exc).__name__
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "smtp_connect_error", "email", email, None, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Could not establish a secure STARTTLS connection to the Gmail SMTP server. Please try again shortly.",
+                    status_code=502,
+                    extra={"error_code": "smtp_connection_failed"},
+                )
+            except smtplib.SMTPException as exc:
+                exc_name = type(exc).__name__
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "smtp_error", "email", email, None, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Email delivery failed due to an SMTP server error. Please try again shortly.",
+                    status_code=502,
+                    extra={"error_code": "smtp_error"},
+                )
+            except (TimeoutError, socket.timeout) as exc:
+                exc_name = type(exc).__name__
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[EMAIL OTP ERROR] exception={exc_name} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "email_timeout", "email", email, None, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Email delivery service timed out. Configure RESEND_API_KEY and EMAIL_FROM for fast HTTPS email delivery, or try again shortly.",
+                    status_code=504,
+                    extra={"error_code": "email_timeout"},
+                )
+            except OSError as exc:
+                exc_name = type(exc).__name__
+                err_no = getattr(exc, "errno", None)
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[EMAIL OTP ERROR] exception={exc_name} errno={err_no} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "email_network_error", "email", email, None, ip_address, f"{exc_name}:{err_no}")
+                raise AuthServiceError(
+                    "Email delivery service is temporarily unreachable. Configure RESEND_API_KEY and EMAIL_FROM for reliable HTTPS email delivery.",
+                    status_code=502,
+                    extra={"error_code": "email_network_error"},
+                )
+            except Exception as exc:
+                exc_name = type(exc).__name__
+                safe_detail = _decode_smtp_error(exc, secrets_to_redact)
+                _log_render_smtp(
+                    "error",
+                    f"[SMTP OTP ERROR] exception={exc_name} host={host} port={port} "
+                    f"user={masked_user} message={safe_detail}",
+                )
+                log_auth_audit("inline_email_otp_send", "smtp_error", "email", email, None, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Unable to send verification email via SMTP. Check server logs and SMTP configuration.",
+                    status_code=502,
+                    extra={"error_code": "smtp_unexpected_error"},
+                )
 
         self._supersede_active_challenges("email", email, "inline_email")
         ch = OtpChallenge(
@@ -996,7 +1203,7 @@ class SupabaseAuthService:
             purpose="inline_email",
             target=email,
             provider="smtp_direct",
-            provider_status="sent_via_smtp",
+            provider_status=delivery_status,
             provider_ref=otp_digest,
             attempts_used=0,
             max_attempts=max_attempts,
@@ -1009,9 +1216,9 @@ class SupabaseAuthService:
         db.session.commit()
         _log_render_smtp(
             "info",
-            f"[SMTP OTP SENT] host={host} port={port} user={masked_user} to={masked_recipient} challenge={ch.challenge_uid}",
+            f"[SMTP OTP SENT] mode={delivery_status} host={host} port={port} user={masked_user} to={masked_recipient} challenge={ch.challenge_uid}",
         )
-        log_auth_audit("inline_email_otp_send", "sent", "email", email, None, ip_address, f"SMTP challenge {ch.challenge_uid}")
+        log_auth_audit("inline_email_otp_send", "sent", "email", email, None, ip_address, f"Challenge {ch.challenge_uid} ({delivery_status})")
         return ch
 
     def verify_inline_smtp_email_otp(
@@ -1088,9 +1295,9 @@ class SupabaseAuthService:
         verify_svc = str(current_app.config.get("TWILIO_VERIFY_SERVICE_SID", "")).strip()
 
         now = utcnow()
-        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS", 300))
-        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS", 60))
-        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS", 5))
+        expiry_sec = int(current_app.config.get("OTP_EXPIRY_SECONDS") or 300)
+        cooldown_sec = int(current_app.config.get("OTP_RESEND_COOLDOWN_SECONDS") or 60)
+        max_attempts = int(current_app.config.get("OTP_MAX_ATTEMPTS") or 5)
         challenge_uid = uuid.uuid4().hex
 
         if verify_svc:

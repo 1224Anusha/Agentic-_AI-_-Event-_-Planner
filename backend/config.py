@@ -78,6 +78,14 @@ class Config:
     SMTP_FROM_EMAIL = _clean_env_str("SMTP_FROM_EMAIL", "") or SMTP_USERNAME
     SMTP_USE_TLS = _clean_env_str("SMTP_USE_TLS", "True").lower() in ("true", "1", "yes")
 
+    # Resend HTTPS Email OTP Configuration (Port 443 — Primary for Render Free Tier & Production)
+    RESEND_API_KEY = _clean_env_str("RESEND_API_KEY", "")
+    EMAIL_FROM = _clean_env_str("EMAIL_FROM", "") or _clean_env_str("RESEND_FROM_EMAIL", "")
+    RESEND_FROM_EMAIL = EMAIL_FROM
+    BREVO_API_KEY = _clean_env_str("BREVO_API_KEY", "")
+    GMAIL_WEBHOOK_URL = _clean_env_str("GMAIL_WEBHOOK_URL", "")
+    GMAIL_WEBHOOK_SECRET = _clean_env_str("GMAIL_WEBHOOK_SECRET", "")
+
     # Supabase Auth & Profile Storage Config
     _raw_supa = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
     for _suffix in ("/rest/v1", "/auth/v1"):
@@ -133,6 +141,12 @@ class TestConfig(Config):
     SMTP_USERNAME = ""
     SMTP_PASSWORD = ""
     SMTP_FROM_EMAIL = ""
+    BREVO_API_KEY = ""
+    RESEND_API_KEY = ""
+    EMAIL_FROM = ""
+    RESEND_FROM_EMAIL = ""
+    GMAIL_WEBHOOK_URL = ""
+    GMAIL_WEBHOOK_SECRET = ""
     TWILIO_ACCOUNT_SID = ""
     TWILIO_AUTH_TOKEN = ""
     TWILIO_FROM_NUMBER = ""

@@ -221,6 +221,7 @@
     let selectedMethod = "email"; // "email" | "mobile"
     let inlineEmailVerifiedValue = "";
     let inlinePhoneVerifiedValue = "";
+    let latestProviderState = null;
 
     const selectEmailMethodBtn = document.getElementById("selectEmailMethodBtn");
     const selectMobileMethodBtn = document.getElementById("selectMobileMethodBtn");
@@ -414,6 +415,11 @@
           method: "POST",
           body: JSON.stringify({ email }),
         });
+        if (latestProviderState) {
+          renderProviderStatus(latestProviderState, "");
+        }
+        regSuccess.textContent = res.message || "Verification OTP sent to your email.";
+        regSuccess.classList.remove("d-none");
         inlineOtpBox.classList.remove("d-none");
         inlineOtpHint.textContent = res.message || "Verification OTP sent to your email.";
         sendEmailVerifyBtn.textContent = "OTP Sent";
@@ -424,6 +430,10 @@
         showToast(res.message || "Verification OTP sent to your email.", "success");
       } catch (err) {
         const errMsg = (err && err.message) ? err.message : "Failed to send verification email OTP. Please try again.";
+        const status = err && Number(err.status || 0);
+        if (status >= 500 || status === 503 || status === 502 || status === 504) {
+          renderProviderStatus(latestProviderState || {}, errMsg);
+        }
         sendEmailVerifyBtn.disabled = false;
         sendEmailVerifyBtn.textContent = "Send OTP";
         if (!inlineOtpBox.classList.contains("d-none")) {
@@ -563,57 +573,75 @@
       }
     });
 
+    function renderProviderStatus(st, runtimeEmailError = "") {
+      const box = document.getElementById("providerStatusBox");
+      if (!box) return;
+      const ch = (st && st.channels) || {};
+      const emailItem = ch.email_otp || { ready: Boolean(st && st.email_otp_ready), missing: [] };
+      const smsItem = ch.sms_otp || { ready: Boolean(st && st.sms_otp_ready), missing: [] };
+
+      const emailAvailable = Boolean(emailItem.ready) && !runtimeEmailError;
+      const smsAvailable = Boolean(smsItem.ready);
+
+      const emailBadge = emailAvailable
+        ? `<span class="badge-cyan">Email Available</span>`
+        : `<span class="status-pill status-Pending">Email Unavailable</span>`;
+      const smsBadge = smsAvailable
+        ? `<span class="badge-cyan">SMS Available</span>`
+        : `<span class="status-pill status-Pending">SMS Unavailable</span>`;
+
+      box.classList.remove("d-none");
+      if (emailAvailable && smsAvailable) {
+        box.style.borderColor = "rgba(34,197,94,0.45)";
+        const emailVia = (st && st.email_provider === "resend") ? "Resend API" : "Email OTP";
+        box.innerHTML = `
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+            <strong>Verification Service Status</strong>
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+              ${emailBadge}
+              ${smsBadge}
+            </div>
+          </div>
+          <div class="text-muted-custom">${escapeHtml(emailVia)} email verification and Twilio SMS verification are available.</div>
+        `;
+        return;
+      }
+
+      box.style.borderColor = "rgba(245,158,11,0.5)";
+      const fmtMissing = (arr) => (arr && arr.length) ? `<div class="text-muted-custom small">Missing: <code>${escapeHtml(arr.join(", "))}</code></div>` : "";
+      const emailDetail = runtimeEmailError
+        ? `<div class="text-danger small">${escapeHtml(runtimeEmailError)}</div>`
+        : (!emailAvailable ? fmtMissing(emailItem.missing) : "");
+      const smsDetail = !smsAvailable ? fmtMissing(smsItem.missing) : "";
+
+      box.innerHTML = `
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+          <strong>Verification Service Status</strong>
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            ${emailBadge}
+            ${smsBadge}
+          </div>
+        </div>
+        <div class="d-flex flex-column gap-1">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
+            <span>Email OTP (Resend API)</span>
+            ${emailBadge}
+          </div>
+          ${emailDetail}
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
+            <span>Mobile SMS OTP (Twilio)</span>
+            ${smsBadge}
+          </div>
+          ${smsDetail}
+        </div>
+      `;
+    }
+
     (async () => {
       try {
         const st = await apiFetch("/api/auth/provider-status?live=1");
-        const box = document.getElementById("providerStatusBox");
-        const ch = st.channels || {};
-        const badge = (ready) => ready
-          ? `<span class="badge-cyan">Configured</span>`
-          : `<span class="status-pill status-Pending">Not Configured</span>`;
-
-        const supaItem = ch.supabase || { ready: st.supabase_admin_configured, missing: [] };
-        const emailItem = ch.email_otp || { ready: st.email_otp_ready, missing: [] };
-        const smsItem = ch.sms_otp || { ready: st.sms_otp_ready, missing: [] };
-
-        const allReady = emailItem.ready && smsItem.ready;
-        box.classList.remove("d-none");
-        if (allReady) {
-          box.style.borderColor = "rgba(34,197,94,0.45)";
-          box.innerHTML = `
-            <div class="d-flex justify-content-between align-items-center mb-1">
-              <strong class="text-white">Verification Providers Ready</strong>
-              <span class="badge-cyan">Email &amp; SMS Active</span>
-            </div>
-            <div class="text-muted-custom">Email OTP and Twilio SMS OTP verification are active on this server.</div>
-          `;
-        } else {
-          box.style.borderColor = "rgba(245,158,11,0.5)";
-          const fmtMissing = (arr) => (arr && arr.length) ? `<span class="text-muted-custom">Missing: <code>${escapeHtml(arr.join(", "))}</code></span>` : "";
-          box.innerHTML = `
-            <div class="fw-bold text-warning mb-2">Verification Provider Configuration Status</div>
-            <div class="d-flex flex-column gap-2">
-              <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
-                <span>1. Supabase Project &amp; Admin API</span>
-                ${badge(supaItem.ready)}
-              </div>
-              ${!supaItem.ready ? fmtMissing(supaItem.missing) : ""}
-              <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
-                <span>2. Email OTP (Supabase Auth + SMTP)</span>
-                ${badge(emailItem.ready)}
-              </div>
-              ${!emailItem.ready ? fmtMissing(emailItem.missing) : ""}
-              <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
-                <span>3. Mobile SMS OTP (Twilio Verify + Phone Auth)</span>
-                ${badge(smsItem.ready)}
-              </div>
-              ${!smsItem.ready ? fmtMissing(smsItem.missing) : ""}
-            </div>
-            <div class="text-muted-custom mt-2 pt-2" style="border-top:1px solid rgba(255,255,255,0.08);">
-              Server owner setup: run <code>python scripts/setup_credentials.py</code> to configure environment variables securely.
-            </div>
-          `;
-        }
+        latestProviderState = st;
+        renderProviderStatus(st);
       } catch (_) {}
     })();
 
