@@ -3284,6 +3284,10 @@ def test_gmail_smtp_render_env_sanitization_starttls_and_safe_error_logging(app,
     from backend.services.config_service import get_safe_smtp_diagnostics, get_smtp_config, sync_env_to_config
 
     # 1. Simulate Render production environment (no .env file; values come from os.environ with spaces/quotes)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("EMAIL_FROM", raising=False)
+    monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
     monkeypatch.setenv("SMTP_HOST", " smtp.gmail.com ")
     monkeypatch.setenv("SMTP_PORT", '"587"')
     monkeypatch.setenv("SMTP_USERNAME", " render.sender@gmail.com ")
@@ -3448,7 +3452,16 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert "RESEND_API_KEY" in send_unavail.get_json()["error"]
     assert "Outbound SMTP port 587 timed out" not in send_unavail.get_json()["error"]
 
-    # 2. With RESEND_API_KEY + EMAIL_FROM configured on Render -> Email Available (Resend API) + HTTPS port 443 delivery
+    # 2. Placeholder RESEND_API_KEY from .env.example is rejected (never treated as active)
+    app.config.update(
+        RESEND_API_KEY="re_your_actual_api_key",
+        EMAIL_FROM="Agentic AI Event Planner <verified-email@yourdomain.com>",
+    )
+    st_placeholder = client.get("/api/auth/provider-status").get_json()
+    assert st_placeholder["email_otp_ready"] is False
+    assert st_placeholder["resend_configured"] is False
+
+    # 3. With real RESEND_API_KEY + EMAIL_FROM configured on Render -> Email Available (Resend API) + HTTPS port 443 delivery
     app.config.update(
         RESEND_API_KEY="re_test_secret_key_9999",
         EMAIL_FROM="Agentic AI Event Planner <onboarding@resend.dev>",
@@ -3506,8 +3519,31 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
         "/api/auth/otp/email/verify-inline",
         json={"email": "resend.student@gmail.com", "otp": rs_otp},
     ).status_code == 200
+    assert "Expires in 5 minutes" in https_requests[-1][2]["html"]
 
-    # 3. Resend API error returns clear meaningful error message (never leaks API key)
+    # 3b. Verify 60s resend cooldown, attempt limit, and 5-minute expiry enforcement on Resend OTP
+    from datetime import timedelta
+    from backend.extensions import db
+    from backend.models.user import OtpChallenge
+
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "cooldown.user@gmail.com"}).status_code == 200
+    early_resend = client.post("/api/auth/otp/email/send-inline", json={"email": "cooldown.user@gmail.com"})
+    assert early_resend.status_code == 429
+    assert early_resend.get_json()["retry_after_seconds"] >= 1
+
+    # Simulate expiry after 5 minutes -> verify rejected as expired
+    with app.app_context():
+        ch_exp = OtpChallenge.query.filter_by(channel="email", target="cooldown.user@gmail.com").first()
+        ch_exp.expires_at = ch_exp.created_at - timedelta(seconds=1)
+        db.session.commit()
+    expired_resp = client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "cooldown.user@gmail.com", "otp": "123456"},
+    )
+    assert expired_resp.status_code == 400
+    assert "expired" in expired_resp.get_json()["error"].lower()
+
+    # 4. Resend API error returns clear meaningful error message (never leaks API key)
     fail_mode["status"] = 401
     fail_mode["msg"] = "API key is invalid"
     bad_key = client.post("/api/auth/otp/email/send-inline", json={"email": "failuser@gmail.com"})

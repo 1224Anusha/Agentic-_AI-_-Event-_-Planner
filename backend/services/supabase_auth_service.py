@@ -998,26 +998,64 @@ class SupabaseAuthService:
         masked_recipient = mask_email(email)
         secrets_to_redact = [password, otp_code]
 
+        expiry_minutes = max(1, expiry_sec // 60)
         subject = "Agentic AI Event Planner — Email Verification Code (OTP)"
         plain_body = (
             f"Agentic AI Event Planner\n\n"
             f"Your Email Verification Code (OTP) is: {otp_code}\n\n"
-            f"Expiration Notice: This code is valid for {max(1, expiry_sec // 60)} minutes.\n"
+            f"Expiration Notice: This code is valid for {expiry_minutes} minutes.\n"
             f"Security Notice: Never share this verification code with anyone. "
             f"If you did not request account verification, please ignore this email.\n"
         )
         html_body = f"""
-            <div style="font-family:Arial,sans-serif;max-width:540px;margin:auto;padding:24px;background:#080D1B;color:#F8FAFC;border-radius:12px;">
-              <h2 style="color:#00C2FF;margin-top:0;">Agentic AI Event Planner</h2>
-              <p>Use the verification code below to confirm your email address:</p>
-              <div style="font-size:30px;font-weight:bold;letter-spacing:6px;padding:14px 20px;background:#111A2E;border:1px solid #755CFF;border-radius:8px;text-align:center;color:#FFFFFF;margin:18px 0;">
-                {otp_code}
-              </div>
-              <p style="font-size:14px;color:#CBD5E1;"><strong>Expiration Notice:</strong> Valid for {max(1, expiry_sec // 60)} minutes.</p>
-              <p style="font-size:13px;color:#94A3B8;border-top:1px solid #1E293B;padding-top:12px;">
-                <strong>Security Notice:</strong> Never share this code with anyone.
-              </p>
-            </div>
+            <!DOCTYPE html>
+            <html lang="en">
+            <head><meta charset="UTF-8" /></head>
+            <body style="margin:0;padding:24px 12px;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #E2E8F0;box-shadow:0 8px 24px rgba(15,23,42,0.08);">
+                <tr>
+                  <td style="background:linear-gradient(135deg,#0B1F3A,#0E7490);padding:26px 28px;text-align:center;">
+                    <div style="display:inline-block;padding:6px 14px;border-radius:999px;background:rgba(255,255,255,0.14);color:#E0F2FE;font-size:12px;font-weight:600;letter-spacing:0.6px;margin-bottom:10px;">
+                      EMAIL VERIFICATION
+                    </div>
+                    <h1 style="margin:0;color:#FFFFFF;font-size:22px;font-weight:700;letter-spacing:-0.2px;">
+                      Agentic AI Event Planner
+                    </h1>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:30px 28px 24px 28px;color:#0F172A;">
+                    <p style="margin:0 0 14px 0;font-size:15px;line-height:1.6;color:#334155;">
+                      Hello! Use the one-time verification code below to verify your email address and complete your organizer account registration:
+                    </p>
+                    <div style="margin:22px 0;padding:18px 20px;background:#F0F9FF;border:2px dashed #06B6D4;border-radius:12px;text-align:center;">
+                      <div style="font-size:12px;text-transform:uppercase;letter-spacing:1.4px;color:#0369A1;font-weight:600;margin-bottom:6px;">
+                        Your 6-Digit Verification Code
+                      </div>
+                      <div style="font-size:34px;font-weight:800;letter-spacing:10px;color:#0B1F3A;font-family:'Courier New',Courier,monospace;">
+                        {otp_code}
+                      </div>
+                    </div>
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:10px;margin:16px 0;">
+                      <tr>
+                        <td style="padding:12px 14px;font-size:13.5px;color:#92400E;line-height:1.5;">
+                          <strong>Expires in {expiry_minutes} minutes:</strong> For your security, this verification code can only be used once and expires automatically after {expiry_minutes} minutes.
+                        </td>
+                      </tr>
+                    </table>
+                    <p style="margin:18px 0 0 0;font-size:13px;line-height:1.6;color:#64748B;border-top:1px solid #E2E8F0;padding-top:14px;">
+                      <strong>Security Notice:</strong> Never share this OTP with anyone. Our team will never ask for your verification code. If you did not request this email, you can safely ignore it.
+                    </p>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="background:#F8FAFC;padding:14px 28px;text-align:center;font-size:12px;color:#94A3B8;border-top:1px solid #E2E8F0;">
+                    &copy; Agentic AI Event Planner &bull; Automated Verification Service
+                  </td>
+                </tr>
+              </table>
+            </body>
+            </html>
             """
 
         delivery_status = "sent_via_smtp"

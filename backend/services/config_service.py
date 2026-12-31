@@ -55,6 +55,27 @@ def sanitize_env_value(value: Any) -> str:
     return cleaned
 
 
+def _is_placeholder_secret(value: str) -> bool:
+    """Detect template/example placeholder strings so they are never treated as live credentials."""
+    low = (value or "").strip().lower()
+    if not low:
+        return True
+    placeholder_tokens = (
+        "your_actual",
+        "your-actual",
+        "your_api_key",
+        "your-api-key",
+        "placeholder",
+        "changeme",
+        "replace_me",
+        "example.com",
+        "yourdomain.com",
+        "<",
+        ">",
+    )
+    return any(tok in low for tok in placeholder_tokens)
+
+
 def sanitize_smtp_password(raw_password: Any, smtp_host: str = "") -> str:
     """Strip quotes/whitespace; remove spaces from Gmail App Passwords (e.g. 'abcd efgh ijkl mnop')."""
     cleaned = sanitize_env_value(raw_password)
@@ -165,10 +186,16 @@ def get_smtp_config() -> Dict[str, Any]:
 
     brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
     resend_api_key = sanitize_env_value(current_app.config.get("RESEND_API_KEY", ""))
+    if _is_placeholder_secret(resend_api_key):
+        resend_api_key = ""
+    if _is_placeholder_secret(brevo_api_key):
+        brevo_api_key = ""
     email_from = (
         sanitize_env_value(current_app.config.get("EMAIL_FROM", ""))
         or sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
     )
+    if email_from and ("yourdomain.com" in email_from.lower() or "verified-email@" in email_from.lower()):
+        email_from = ""
     gmail_webhook_url = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_URL", ""))
     gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
 

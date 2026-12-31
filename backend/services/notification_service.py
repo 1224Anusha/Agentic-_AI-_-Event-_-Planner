@@ -7,6 +7,8 @@ import sys
 from email.message import EmailMessage
 from typing import Optional
 
+import requests
+
 from backend.extensions import db
 from backend.models.planning import Notification
 from backend.services.config_service import get_smtp_config
@@ -16,11 +18,45 @@ logger = logging.getLogger(__name__)
 
 
 def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
-    """Send an email via SMTP STARTTLS when configured; returns True on success, False otherwise."""
+    """Send an email via Resend HTTPS API (preferred) or local SMTP STARTTLS; returns True on success."""
     try:
         smtp_cfg = get_smtp_config()
     except RuntimeError:
         return False
+
+    if not to_email:
+        return False
+
+    # Prefer Resend HTTPS API (port 443 — works on Render Free Tier)
+    if smtp_cfg.get("resend_api_key"):
+        raw_from = (smtp_cfg.get("email_from") or "").strip()
+        bare_addr = raw_from.split("<", 1)[1].split(">", 1)[0].strip() if ("<" in raw_from and ">" in raw_from) else raw_from
+        domain = bare_addr.split("@", 1)[-1].lower() if "@" in bare_addr else ""
+        if not domain or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
+            from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
+        elif "<" in raw_from and ">" in raw_from:
+            from_header = raw_from
+        else:
+            from_header = f"Agentic AI Event Planner <{bare_addr}>"
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {smtp_cfg['resend_api_key']}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": from_header,
+                    "to": [to_email],
+                    "subject": subject,
+                    "text": body,
+                },
+                timeout=15,
+            )
+            return resp.status_code in (200, 201, 202)
+        except Exception as exc:
+            logger.warning("[RESEND NOTIFICATION ERROR] exception=%s", type(exc).__name__)
+            return False
 
     host = smtp_cfg["host"]
     port = smtp_cfg["port"]
@@ -29,7 +65,7 @@ def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
     from_email = smtp_cfg["from_email"] or username
     use_tls = smtp_cfg["use_tls"]
 
-    if not host or not to_email or not from_email:
+    if not host or not from_email:
         return False
 
     msg = EmailMessage()
@@ -40,7 +76,7 @@ def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
 
     ssl_context = ssl.create_default_context()
     try:
-        with smtplib.SMTP(host, port, timeout=15) as server:
+        with smtplib.SMTP(host, port, timeout=10) as server:
             server.ehlo()
             if use_tls or port == 587:
                 try:
