@@ -37,6 +37,26 @@ def verify_configured_services(env_map: dict) -> None:
     else:
         print("  [SKIP] Supabase URL / Anon Key not configured.")
 
+    resend_key = (env_map.get("RESEND_API_KEY") or "").strip()
+    email_from = (env_map.get("EMAIL_FROM") or "").strip() or "onboarding@resend.dev"
+    if resend_key and "your_actual" not in resend_key.lower():
+        try:
+            rr = requests.get(
+                "https://api.resend.com/domains",
+                headers={"Authorization": f"Bearer {resend_key}"},
+                timeout=8,
+            )
+            if rr.status_code == 200:
+                print(f"  [OK] Resend API key verified (EMAIL_FROM={email_from}).")
+            elif rr.status_code == 401 and "restricted to only send emails" in rr.text.lower():
+                print(f"  [OK] Resend send-only API key recognized (EMAIL_FROM={email_from}).")
+            else:
+                print(f"  [FAIL] Resend API returned HTTP {rr.status_code}: {rr.text[:160]}")
+        except Exception as exc:
+            print(f"  [FAIL] Resend API unreachable: {type(exc).__name__}")
+    else:
+        print("  [SKIP] RESEND_API_KEY not configured (required for Render Free Tier Email OTP).")
+
     smtp_host = (env_map.get("SMTP_HOST") or "").strip()
     smtp_port = int((env_map.get("SMTP_PORT") or "587").strip() or 587)
     smtp_user = (env_map.get("SMTP_USERNAME") or "").strip()

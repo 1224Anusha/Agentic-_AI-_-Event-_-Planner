@@ -423,7 +423,9 @@
         inlineOtpBox.classList.remove("d-none");
         inlineOtpHint.textContent = res.message || "Verification OTP sent to your email.";
         sendEmailVerifyBtn.textContent = "OTP Sent";
-        document.getElementById("inlineEmailOtpInput").focus();
+        const otpInputEl = document.getElementById("inlineEmailOtpInput");
+        otpInputEl.value = "";
+        otpInputEl.focus();
         const ch = res.challenge || {};
         startCooldown(resendInlineOtpBtn, ch.resend_in_seconds || 60, (id) => { emailCooldownTimer = id; }, emailCooldownTimer);
         startExpiryCountdown(emailExpiryBadge, ch.expires_in_seconds || 300, (id) => { emailExpiryTimer = id; }, emailExpiryTimer);
