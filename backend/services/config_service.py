@@ -504,16 +504,12 @@ def probe_smtp_connection(
             ),
         }
     except (TimeoutError, socket.timeout, OSError):
-        is_render = bool(os.environ.get("RENDER"))
-        if is_render:
-            err = (
-                f"Outbound SMTP connection to {host}:{port} timed out or was blocked on Render "
-                "(Render Free Tier blocks outbound SMTP ports 25/465/587). Upgrade to a Render Paid plan for "
-                "direct Gmail SMTP, or set GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS (port 443) delivery."
-            )
-        else:
-            err = f"Could not reach SMTP server {host}:{port}. Check network access and SMTP_HOST/SMTP_PORT."
-        result = {"reachable": False, "valid": False, "state": "unavailable", "error": err}
+        result = {
+            "reachable": False,
+            "valid": False,
+            "state": "unavailable",
+            "error": "Email verification service is temporarily unreachable. Please try again shortly or verify with Mobile Number.",
+        }
     except smtplib.SMTPException:
         result = {
             "reachable": True,

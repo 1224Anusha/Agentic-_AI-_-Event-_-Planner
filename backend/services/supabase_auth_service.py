@@ -1270,7 +1270,7 @@ class SupabaseAuthService:
                 )
                 log_auth_audit("inline_email_otp_send", "email_timeout", "email", email, None, ip_address, exc_name)
                 raise AuthServiceError(
-                    f"Connection to Gmail SMTP ({host}:{port}) timed out. If running on Render Free Tier, outbound SMTP ports 25/465/587 are blocked by Render — upgrade Render to a paid instance for direct Gmail SMTP, or configure GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS (port 443) delivery.",
+                    "Email verification service timed out. Please try again shortly or verify with Mobile Number.",
                     status_code=504,
                     extra={"error_code": "email_timeout", "provider_state": "unavailable"},
                 )
@@ -1285,7 +1285,7 @@ class SupabaseAuthService:
                 )
                 log_auth_audit("inline_email_otp_send", "email_network_error", "email", email, None, ip_address, f"{exc_name}:{err_no}")
                 raise AuthServiceError(
-                    f"Gmail SMTP server ({host}:{port}) is unreachable. On Render Free Tier, outbound SMTP ports 25/465/587 are blocked — upgrade to a Render paid plan for direct Gmail SMTP or set GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS delivery.",
+                    "Email verification service is temporarily unreachable. Please try again shortly or verify with Mobile Number.",
                     status_code=502,
                     extra={"error_code": "email_network_error", "provider_state": "unavailable"},
                 )
