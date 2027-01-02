@@ -179,7 +179,8 @@ async function apiFetch(url, options = {}) {
   const resp = await fetch(url, opts);
   const contentType = resp.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await resp.json() : null;
-  if (resp.status === 401 && !String(url).startsWith("/api/auth/login")) {
+  const isPublicAuthApi = String(url).startsWith("/api/auth/login") || String(url).startsWith("/api/auth/otp/") || String(url).startsWith("/api/auth/register");
+  if (resp.status === 401 && !isPublicAuthApi && !(data && data.provider)) {
     showToast("Session expired or unauthenticated. Redirecting to login...", "warning");
     setTimeout(() => { window.location.href = "/login"; }, 900);
     const err = new Error("Unauthorized");

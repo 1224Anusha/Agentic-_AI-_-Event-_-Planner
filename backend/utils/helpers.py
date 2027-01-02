@@ -243,6 +243,10 @@ def normalize_e164_phone(raw_phone: str, default_country_code: str = "+91") -> T
         cleaned = "+" + cleaned[2:]
 
     if cleaned.startswith("+"):
+        if cleaned.startswith("+91"):
+            if not re.match(r"^\+91[6-9]\d{9}$", cleaned):
+                return None, "Enter a valid 10-digit Indian mobile number starting with 6–9 (e.g., +919876543210)."
+            return cleaned, None
         if not E164_REGEX.match(cleaned):
             return None, "Enter a valid mobile number with country code (e.g., +919876543210 or +14155552671)."
         return cleaned, None

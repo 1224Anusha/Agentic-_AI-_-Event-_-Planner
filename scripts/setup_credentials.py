@@ -38,7 +38,7 @@ def verify_configured_services(env_map: dict) -> None:
         print("  [SKIP] Supabase URL / Anon Key not configured.")
 
     resend_key = (env_map.get("RESEND_API_KEY") or "").strip()
-    email_from = (env_map.get("EMAIL_FROM") or "").strip() or "onboarding@resend.dev"
+    email_from = (env_map.get("RESEND_FROM_EMAIL") or env_map.get("EMAIL_FROM") or "").strip() or "onboarding@resend.dev"
     if resend_key and "your_actual" not in resend_key.lower():
         try:
             rr = requests.get(
@@ -76,6 +76,7 @@ def verify_configured_services(env_map: dict) -> None:
 
     tw_sid = (env_map.get("TWILIO_ACCOUNT_SID") or "").strip()
     tw_tok = (env_map.get("TWILIO_AUTH_TOKEN") or "").strip()
+    tw_vsid = (env_map.get("TWILIO_VERIFY_SERVICE_SID") or "").strip()
     if tw_sid and tw_tok:
         try:
             r = requests.get(
@@ -87,22 +88,34 @@ def verify_configured_services(env_map: dict) -> None:
                 acct = r.json()
                 acct_type = acct.get("type", "Unknown")
                 print(f"  [OK] Twilio Account verified (status={acct.get('status')}, type={acct_type}).")
-                rn = requests.get(
-                    f"https://api.twilio.com/2010-04-01/Accounts/{tw_sid}/IncomingPhoneNumbers.json",
-                    auth=(tw_sid, tw_tok),
-                    timeout=8,
-                )
-                active_nums = [x.get("phone_number") for x in (rn.json().get("incoming_phone_numbers") or [])] if rn.status_code == 200 else []
-                ms = requests.get(
-                    "https://messaging.twilio.com/v1/Services",
-                    auth=(tw_sid, tw_tok),
-                    timeout=8,
-                )
-                msg_svcs = [x.get("sid") for x in (ms.json().get("services") or [])] if ms.status_code == 200 else []
-                if not active_nums and not msg_svcs:
-                    print("  [ACTION] No active Twilio Phone Number or Messaging Service found on this Twilio account.")
+                if tw_vsid:
+                    rv = requests.get(
+                        f"https://verify.twilio.com/v2/Services/{tw_vsid}",
+                        auth=(tw_sid, tw_tok),
+                        timeout=8,
+                    )
+                    if rv.status_code == 200:
+                        vj = rv.json() or {}
+                        print(f"  [OK] Twilio Verify Service operational ('{vj.get('friendly_name')}', code_length={vj.get('code_length')}) — no separate sender phone number required.")
+                    else:
+                        print(f"  [FAIL] Twilio Verify Service check returned HTTP {rv.status_code}.")
+                else:
+                    rn = requests.get(
+                        f"https://api.twilio.com/2010-04-01/Accounts/{tw_sid}/IncomingPhoneNumbers.json",
+                        auth=(tw_sid, tw_tok),
+                        timeout=8,
+                    )
+                    active_nums = [x.get("phone_number") for x in (rn.json().get("incoming_phone_numbers") or [])] if rn.status_code == 200 else []
+                    ms = requests.get(
+                        "https://messaging.twilio.com/v1/Services",
+                        auth=(tw_sid, tw_tok),
+                        timeout=8,
+                    )
+                    msg_svcs = [x.get("sid") for x in (ms.json().get("services") or [])] if ms.status_code == 200 else []
+                    if not active_nums and not msg_svcs:
+                        print("  [ACTION] Configure TWILIO_VERIFY_SERVICE_SID (VA...) or an active Twilio Phone Number / Messaging Service.")
                 if str(acct_type).lower() == "trial":
-                    print("  [WARN] Twilio account is Trial: SMS can ONLY reach manually verified recipient numbers unless upgraded (and India +91 Geo-Permissions enabled).")
+                    print("  [WARN] Twilio account is Trial: SMS can ONLY reach verified tester / Caller ID numbers until upgraded (and India +91 Geo-Permissions enabled).")
             else:
                 print(f"  [FAIL] Twilio API returned HTTP {r.status_code}.")
         except Exception as exc:

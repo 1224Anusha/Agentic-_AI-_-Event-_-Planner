@@ -1,12 +1,35 @@
 """Server-side external provider credential inspection & live Supabase channel probing (never exposes secrets)."""
 
+import hashlib
 import os
-from typing import Any, Dict, List, Optional
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from dotenv import dotenv_values
 import requests
 from flask import current_app
 from backend.config import BASE_DIR
 from backend.utils.helpers import mask_email
+
+_RESEND_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_TWILIO_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_RESEND_PROBE_TTL_SECONDS = 30.0
+_EMAIL_ADDR_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_DISALLOWED_RESEND_DOMAINS = frozenset({
+    "resend.dev",
+    "gmail.com",
+    "googlemail.com",
+    "yahoo.com",
+    "yahoo.in",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "icloud.com",
+    "proton.me",
+    "protonmail.com",
+    "example.com",
+    "yourdomain.com",
+})
 
 
 CREDENTIAL_SPECS = [
@@ -14,7 +37,7 @@ CREDENTIAL_SPECS = [
     ("SUPABASE_ANON_KEY", "Supabase anon / publishable key", "Supabase Auth", False),
     ("SUPABASE_SERVICE_ROLE_KEY", "Supabase service-role / secret key", "Supabase Admin & Profile Sync", True),
     ("RESEND_API_KEY", "Resend API key for HTTPS Email OTP (re_...)", "Email OTP / Resend API", True),
-    ("EMAIL_FROM", "Verified sender email address for Resend (e.g. onboarding@resend.dev)", "Email OTP / Resend API", False),
+    ("RESEND_FROM_EMAIL", "Verified sender email address for Resend (e.g. Agentic AI Event Planner <noreply@yourdomain.com>)", "Email OTP / Resend API", False),
     ("SMTP_HOST", "Optional local SMTP host", "Email OTP / Local SMTP", False),
     ("SMTP_PORT", "Optional local SMTP port (587)", "Email OTP / Local SMTP", False),
     ("SMTP_USERNAME", "Optional local SMTP username", "Email OTP / Local SMTP", False),
@@ -76,6 +99,398 @@ def _is_placeholder_secret(value: str) -> bool:
     return any(tok in low for tok in placeholder_tokens)
 
 
+def sanitize_resend_api_key(value: Any) -> str:
+    """Normalize RESEND_API_KEY by stripping quotes, accidental 'RESEND_API_KEY=' or 'Bearer ' prefixes, and whitespace."""
+    cleaned = sanitize_env_value(value)
+    if cleaned.upper().startswith("RESEND_API_KEY="):
+        cleaned = sanitize_env_value(cleaned.split("=", 1)[1])
+    if cleaned.lower().startswith("bearer "):
+        cleaned = sanitize_env_value(cleaned[7:])
+    return "".join(cleaned.split())
+
+
+def validate_resend_api_key_format(key: str) -> Tuple[bool, str]:
+    """Validate RESEND_API_KEY format without ever exposing the key itself."""
+    if not key or _is_placeholder_secret(key):
+        return False, "missing_or_placeholder"
+    if any(ch in key for ch in ("...", "…", "•", "*")):
+        return False, "masked_or_truncated"
+    if not key.startswith("re_"):
+        return False, "missing_re_prefix"
+    if len(key) < 20:
+        return False, "too_short"
+    return True, ""
+
+
+def _extract_bare_email(raw_email: str) -> str:
+    cleaned = sanitize_env_value(raw_email)
+    if "<" in cleaned and ">" in cleaned:
+        return cleaned.split("<", 1)[1].split(">", 1)[0].strip()
+    return cleaned
+
+
+def validate_resend_from_email(raw_from: Any) -> Tuple[bool, str, str, str, str]:
+    """
+    Validate RESEND_FROM_EMAIL / EMAIL_FROM for Resend delivery.
+    Returns (can_send, mode, error_message, bare_email, formatted_from_header).
+    Modes:
+      - 'available': custom verified-capable domain (can deliver to any recipient once DNS verified)
+      - 'testing_only': Resend's onboarding@resend.dev sandbox sender (only authorized owner email)
+      - 'unavailable': unset, malformed, or unverifiable public webmail (@gmail.com, etc.)
+    """
+    cleaned = sanitize_env_value(raw_from)
+    if not cleaned:
+        return (
+            False,
+            "unavailable",
+            "RESEND_FROM_EMAIL (or EMAIL_FROM) is not configured. Verify a domain at resend.com/domains and set RESEND_FROM_EMAIL to an address on that domain.",
+            "",
+            "",
+        )
+
+    bare = _extract_bare_email(cleaned).lower()
+    if not _EMAIL_ADDR_RE.match(bare):
+        return (
+            False,
+            "unavailable",
+            "RESEND_FROM_EMAIL is not a valid email address. Use format 'Agentic AI Event Planner <noreply@yourdomain.com>'.",
+            "",
+            "",
+        )
+
+    domain = bare.split("@", 1)[1].lower()
+    if domain == "resend.dev" or domain.endswith(".resend.dev"):
+        formatted = cleaned if ("<" in cleaned and ">" in cleaned) else f"Agentic AI Event Planner <{bare}>"
+        return (
+            True,
+            "testing_restricted",
+            "Resend is in testing-restricted mode (onboarding@resend.dev): OTP emails can only reach your own Resend account email until you verify a custom domain at resend.com/domains and set RESEND_FROM_EMAIL.",
+            bare,
+            formatted,
+        )
+    if domain in _DISALLOWED_RESEND_DOMAINS or domain.endswith(".local") or "verified-email@" in bare:
+        return (
+            False,
+            "unavailable",
+            f"Public/unverifiable domain '{domain}' cannot be used as a Resend sender. Set RESEND_FROM_EMAIL to an address on your verified custom domain (e.g. noreply@yourdomain.com), or use onboarding@resend.dev for authorized Resend testing.",
+            bare,
+            "",
+        )
+
+    formatted = cleaned if ("<" in cleaned and ">" in cleaned) else f"Agentic AI Event Planner <{bare}>"
+    return True, "configured", "", bare, formatted
+
+
+def _is_valid_twilio_sender(verify_sid: str, msg_sid: str, phone_num: str) -> Tuple[bool, str]:
+    """Validate configured Twilio sender (Verify Service VA..., Messaging Service MG..., or E.164 TWILIO_PHONE_NUMBER)."""
+    if verify_sid:
+        if verify_sid.startswith("VA") and len(verify_sid) >= 10:
+            return True, ""
+        return False, "TWILIO_VERIFY_SERVICE_SID must start with 'VA'."
+    if msg_sid:
+        if msg_sid.startswith("MG") and len(msg_sid) >= 10:
+            return True, ""
+        return False, "TWILIO_MESSAGING_SERVICE_SID must start with 'MG'."
+    if phone_num:
+        if re.match(r"^\+[1-9]\d{6,14}$", phone_num):
+            return True, ""
+        return False, "TWILIO_PHONE_NUMBER must be a valid E.164 Twilio phone number (e.g. +14155550100)."
+    return False, "Configure TWILIO_PHONE_NUMBER, TWILIO_MESSAGING_SERVICE_SID (MG...), or TWILIO_VERIFY_SERVICE_SID (VA...)."
+
+
+def probe_twilio_account(
+    account_sid: str,
+    auth_token: str,
+    has_verify_service: bool = False,
+    verify_service_sid: str = "",
+) -> Dict[str, Any]:
+    """
+    Probe Twilio Account status, optional Verify Service validity, and informational balance.
+    Maps cleanly into the 5 production SMS states:
+      - 'available': Active Paid (Full) Twilio account with approved sender & positive balance
+      - 'trial_restricted': Active Trial Twilio account (verified tester recipients only)
+      - 'restricted': Geographic / regulatory / sender restrictions
+      - 'configuration_required': Account upgrade/funding or sender setup incomplete
+      - 'unavailable': Missing credentials, invalid auth (401/403), or inactive/suspended account
+    """
+    if not account_sid or not auth_token:
+        return {
+            "reachable": False,
+            "valid": False,
+            "credentials_configured": False,
+            "is_trial": False,
+            "verified_recipient_required": False,
+            "insufficient_balance": False,
+            "production_ready": False,
+            "state": "unavailable",
+            "error": "Twilio credentials missing.",
+        }
+
+    key_hash = hashlib.sha256(
+        f"{account_sid}:{auth_token}:{int(bool(has_verify_service))}:{verify_service_sid}".encode("utf-8")
+    ).hexdigest()
+    now = time.monotonic()
+    cached = _TWILIO_PROBE_CACHE.get(key_hash)
+    if cached and (now - cached[0]) < _RESEND_PROBE_TTL_SECONDS:
+        return cached[1]
+
+    try:
+        resp = requests.get(
+            f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}.json",
+            auth=(account_sid, auth_token),
+            timeout=4,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            acct_type = str(data.get("type") or "").strip()
+            acct_status = str(data.get("status") or "active").strip().lower()
+            is_trial = acct_type.lower() == "trial"
+
+            # Fetch balance strictly as informational metadata — never as sole availability blocker
+            balance_val: Optional[float] = None
+            balance_currency = "USD"
+            try:
+                bal_resp = requests.get(
+                    f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Balance.json",
+                    auth=(account_sid, auth_token),
+                    timeout=4,
+                )
+                if bal_resp.status_code == 200:
+                    bal_data = bal_resp.json() or {}
+                    if bal_data.get("balance") is not None:
+                        balance_val = float(bal_data.get("balance"))
+                        balance_currency = str(bal_data.get("currency") or "USD").strip()
+            except (requests.RequestException, ValueError, TypeError):
+                balance_val = None
+
+            # Always validate Twilio Verify Service SID when configured (no separate sender phone number required)
+            verify_service_valid: Optional[bool] = None
+            verify_service_name = ""
+            if verify_service_sid and verify_service_sid.startswith("VA"):
+                try:
+                    v_resp = requests.get(
+                        f"https://verify.twilio.com/v2/Services/{verify_service_sid}",
+                        auth=(account_sid, auth_token),
+                        timeout=4,
+                    )
+                    if v_resp.status_code == 200:
+                        verify_service_valid = True
+                        verify_service_name = str((v_resp.json() or {}).get("friendly_name") or "").strip()
+                    elif v_resp.status_code in (401, 403, 404):
+                        verify_service_valid = False
+                except requests.RequestException:
+                    verify_service_valid = None
+
+            if acct_status != "active":
+                result = {
+                    "reachable": True,
+                    "valid": False,
+                    "credentials_configured": True,
+                    "verify_service_valid": verify_service_valid,
+                    "account_type": acct_type,
+                    "account_status": acct_status,
+                    "is_trial": is_trial,
+                    "verified_recipient_required": is_trial,
+                    "insufficient_balance": False,
+                    "production_ready": False,
+                    "balance": balance_val,
+                    "currency": balance_currency,
+                    "state": "unavailable",
+                    "error": f"Twilio account status is '{acct_status}'. Check your Twilio Console.",
+                    "notice": "",
+                }
+            elif verify_service_valid is False:
+                result = {
+                    "reachable": True,
+                    "valid": False,
+                    "credentials_configured": True,
+                    "verify_service_valid": False,
+                    "account_type": acct_type,
+                    "account_status": acct_status,
+                    "is_trial": is_trial,
+                    "verified_recipient_required": is_trial,
+                    "insufficient_balance": False,
+                    "production_ready": False,
+                    "balance": balance_val,
+                    "currency": balance_currency,
+                    "state": "unavailable",
+                    "error": "Configured TWILIO_VERIFY_SERVICE_SID was not found or is unauthorized in your Twilio account.",
+                    "notice": "",
+                }
+            elif is_trial:
+                # Active Trial account with valid Twilio Verify Service: operational for verified numbers
+                result = {
+                    "reachable": True,
+                    "valid": True,
+                    "credentials_configured": True,
+                    "verify_service_valid": verify_service_valid,
+                    "verify_service_name": verify_service_name,
+                    "account_type": "Trial",
+                    "account_status": acct_status,
+                    "is_trial": True,
+                    "verified_recipient_required": True,
+                    "insufficient_balance": False,
+                    "production_ready": False,
+                    "balance": balance_val,
+                    "currency": balance_currency,
+                    "state": "available",
+                    "error": "",
+                    "notice": (
+                        "Twilio Verify is active (Trial account: delivers SMS OTPs to verified tester numbers "
+                        "in your Twilio Console until upgraded)."
+                    ),
+                }
+            else:
+                low_bal_warn = bool(balance_val is not None and balance_val <= 0.0)
+                state = "configuration_required" if low_bal_warn else "available"
+                err_msg = (
+                    f"Twilio production account balance is {balance_val:.2f} {balance_currency}. Add funds at console.twilio.com/billing to send SMS OTPs."
+                    if low_bal_warn
+                    else ""
+                )
+
+                result = {
+                    "reachable": True,
+                    "valid": True,
+                    "credentials_configured": True,
+                    "verify_service_valid": verify_service_valid,
+                    "verify_service_name": verify_service_name,
+                    "account_type": acct_type or "Full",
+                    "account_status": acct_status,
+                    "is_trial": False,
+                    "verified_recipient_required": False,
+                    "insufficient_balance": low_bal_warn,
+                    "production_ready": state == "available",
+                    "balance": balance_val,
+                    "currency": balance_currency,
+                    "state": state,
+                    "error": err_msg,
+                    "notice": "",
+                }
+        elif resp.status_code in (401, 403):
+            result = {
+                "reachable": True,
+                "valid": False,
+                "credentials_configured": True,
+                "account_type": "",
+                "account_status": "unauthorized",
+                "is_trial": False,
+                "verified_recipient_required": False,
+                "insufficient_balance": False,
+                "production_ready": False,
+                "state": "unavailable",
+                "error": "Twilio authentication failed. Verify TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN.",
+            }
+        else:
+            result = {
+                "reachable": True,
+                "valid": None,
+                "credentials_configured": True,
+                "account_type": "",
+                "account_status": "unknown",
+                "is_trial": False,
+                "verified_recipient_required": False,
+                "insufficient_balance": False,
+                "production_ready": False,
+                "state": "configuration_required",
+                "error": "",
+            }
+    except requests.RequestException:
+        return {
+            "reachable": False,
+            "valid": None,
+            "credentials_configured": True,
+            "account_type": "",
+            "account_status": "unreachable",
+            "is_trial": False,
+            "verified_recipient_required": False,
+            "insufficient_balance": False,
+            "production_ready": False,
+            "state": "configuration_required",
+            "error": "",
+        }
+
+    _TWILIO_PROBE_CACHE[key_hash] = (now, result)
+    return result
+
+
+def probe_resend_api_key(api_key: str, sender_domain: str = "") -> Dict[str, Any]:
+    """Run a fast, non-sending live Resend API key & domain validation check (cached briefly by SHA-256 hash)."""
+    fmt_ok, issue = validate_resend_api_key_format(api_key)
+    if not fmt_ok:
+        msg_map = {
+            "masked_or_truncated": "RESEND_API_KEY appears truncated or masked. Copy the full key (starts with re_) when creating a new API key in Resend.",
+            "missing_re_prefix": "RESEND_API_KEY format is invalid (Resend API keys must start with 're_').",
+            "too_short": "RESEND_API_KEY appears incomplete. Paste the full Resend API key into Render Environment Variables.",
+        }
+        return {
+            "reachable": False,
+            "valid": False,
+            "issue": issue,
+            "error": msg_map.get(issue, "RESEND_API_KEY is missing or invalid."),
+        }
+
+    norm_domain = (sender_domain or "").strip().lower()
+    key_hash = hashlib.sha256(f"{api_key}:{norm_domain}".encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    cached = _RESEND_PROBE_CACHE.get(key_hash)
+    if cached and (now - cached[0]) < _RESEND_PROBE_TTL_SECONDS:
+        return cached[1]
+
+    try:
+        resp = requests.get(
+            "https://api.resend.com/domains",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=4,
+        )
+        body_text = (resp.text or "").lower()
+        body_json = {}
+        try:
+            body_json = resp.json() or {}
+        except Exception:
+            body_json = {}
+        body_name = str(body_json.get("name") or "").lower()
+
+        if resp.status_code == 200:
+            domains_list = body_json.get("data") if isinstance(body_json, dict) else None
+            if norm_domain and isinstance(domains_list, list):
+                verified_domains = {
+                    str(d.get("name") or "").strip().lower()
+                    for d in domains_list
+                    if isinstance(d, dict) and str(d.get("status") or "").strip().lower() == "verified"
+                }
+                if norm_domain not in verified_domains:
+                    result = {
+                        "reachable": True,
+                        "valid": False,
+                        "scope": "full_access",
+                        "domain_verified": False,
+                        "error": f"Sender domain '{norm_domain}' is not verified in Resend. Complete DNS verification at resend.com/domains before sending OTPs to external recipients.",
+                    }
+                else:
+                    result = {"reachable": True, "valid": True, "scope": "full_access", "domain_verified": True, "error": ""}
+            else:
+                result = {"reachable": True, "valid": True, "scope": "full_access", "error": ""}
+        elif resp.status_code == 401 and (
+            body_name == "restricted_api_key" or "restricted to only send emails" in body_text
+        ):
+            result = {"reachable": True, "valid": True, "scope": "sending_access", "error": ""}
+        elif resp.status_code in (401, 403):
+            result = {
+                "reachable": True,
+                "valid": False,
+                "status_code": resp.status_code,
+                "error": "Resend API authentication failed (invalid or revoked key). Create a new API key in Resend and update RESEND_API_KEY in Render Environment Variables.",
+            }
+        else:
+            result = {"reachable": True, "valid": None, "status_code": resp.status_code, "error": ""}
+    except requests.RequestException:
+        return {"reachable": False, "valid": None, "error": ""}
+
+    _RESEND_PROBE_CACHE[key_hash] = (now, result)
+    return result
+
+
 def sanitize_smtp_password(raw_password: Any, smtp_host: str = "") -> str:
     """Strip quotes/whitespace; remove spaces from Gmail App Passwords (e.g. 'abcd efgh ijkl mnop')."""
     cleaned = sanitize_env_value(raw_password)
@@ -114,6 +529,7 @@ def sync_env_to_config() -> None:
     else:
         # Production (e.g., Render): read directly from os.environ
         known_keys = {spec[0] for spec in CREDENTIAL_SPECS} | set(SMTP_ENV_KEYS) | {
+            "TWILIO_PHONE_NUMBER",
             "TWILIO_MESSAGING_SERVICE_SID",
             "TWILIO_VERIFY_SERVICE_SID",
             "OTP_EXPIRY_SECONDS",
@@ -146,6 +562,8 @@ def sync_env_to_config() -> None:
             current_app.config[k] = (cleaned or "True").lower() in ("true", "1", "yes")
         elif k == "SMTP_PASSWORD":
             current_app.config[k] = sanitize_smtp_password(cleaned, resolved_host)
+        elif k == "RESEND_API_KEY":
+            current_app.config[k] = sanitize_resend_api_key(cleaned)
         else:
             current_app.config[k] = cleaned
 
@@ -185,57 +603,91 @@ def get_smtp_config() -> Dict[str, Any]:
         use_tls = bool(raw_tls)
 
     brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
-    resend_api_key = sanitize_env_value(current_app.config.get("RESEND_API_KEY", ""))
+    resend_api_key = sanitize_resend_api_key(current_app.config.get("RESEND_API_KEY", ""))
     if _is_placeholder_secret(resend_api_key):
         resend_api_key = ""
     if _is_placeholder_secret(brevo_api_key):
         brevo_api_key = ""
-    email_from = (
-        sanitize_env_value(current_app.config.get("EMAIL_FROM", ""))
-        or sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
+    resend_key_format_ok, resend_key_issue = validate_resend_api_key_format(resend_api_key) if resend_api_key else (False, "missing")
+    email_from_raw = (
+        sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
+        or sanitize_env_value(current_app.config.get("EMAIL_FROM", ""))
     )
-    if email_from and ("yourdomain.com" in email_from.lower() or "verified-email@" in email_from.lower()):
-        email_from = ""
+    resend_from_can_send, resend_from_mode, resend_from_error, resend_from_bare, resend_from_header = validate_resend_from_email(email_from_raw)
+    resend_from_ok = bool(resend_from_can_send and resend_from_mode == "configured")
+    email_from = email_from_raw if resend_from_can_send else ""
     gmail_webhook_url = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_URL", ""))
     gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
 
+    is_render = bool(os.environ.get("RENDER"))
+    smtp_credentials_present = bool(host and username and password)
+
+    # Choose the best unrestricted email provider first; never let Resend's testing-only sandbox
+    # override Brevo, Google Apps Script HTTPS relay, or working local Gmail SMTP.
     https_provider = ""
-    if resend_api_key:
+    if resend_api_key and resend_from_mode == "configured":
         https_provider = "resend"
     elif brevo_api_key:
         https_provider = "brevo"
     elif gmail_webhook_url:
         https_provider = "gmail_webhook"
-
-    is_render = bool(os.environ.get("RENDER"))
-    smtp_credentials_present = bool(host and username and password)
+    elif not is_render and smtp_credentials_present:
+        https_provider = ""
+    elif resend_api_key:
+        https_provider = "resend"
 
     missing: List[str] = []
-    if https_provider:
+    if https_provider == "resend":
+        if not resend_key_format_ok:
+            missing.append("RESEND_API_KEY")
+        if not resend_from_can_send:
+            missing.append("RESEND_FROM_EMAIL")
+        ready = bool(resend_key_format_ok and resend_from_can_send)
+    elif https_provider:
         ready = True
     elif is_render:
-        # Render Free Tier blocks outbound SMTP ports (25/465/587); require HTTPS email API (Resend)
+        # Render Free Tier blocks outbound SMTP ports (25/465/587); require HTTPS email API
         ready = False
         missing.append("RESEND_API_KEY")
-        if not email_from:
-            missing.append("EMAIL_FROM")
+        if not resend_from_can_send:
+            missing.append("RESEND_FROM_EMAIL")
     else:
         ready = smtp_credentials_present
         if not ready:
             missing.append("RESEND_API_KEY")
-            if not email_from:
-                missing.append("EMAIL_FROM")
+            if not resend_from_can_send:
+                missing.append("RESEND_FROM_EMAIL")
+
+    if https_provider == "brevo":
+        # Brevo allows any verified Gmail/custom sender address
+        brevo_sender = _extract_bare_email(email_from_raw) if email_from_raw else (username or from_email)
+        resolved_from_email = brevo_sender
+    elif https_provider == "resend":
+        resolved_from_email = resend_from_bare or from_email
+    else:
+        resolved_from_email = from_email or resend_from_bare
 
     return {
         "host": host,
         "port": port,
         "username": username,
         "password": password,
-        "from_email": email_from or from_email,
+        "from_email": resolved_from_email,
         "email_from": email_from,
+        "email_from_raw": email_from_raw,
+        "resend_from_can_send": resend_from_can_send,
+        "resend_from_mode": resend_from_mode,
+        "resend_from_ok": resend_from_ok,
+        "resend_from_error": resend_from_error,
+        "resend_from_bare": resend_from_bare,
+        "resend_from_header": resend_from_header,
+        "resend_from_domain": resend_from_bare.split("@", 1)[1] if "@" in resend_from_bare else "",
         "use_tls": use_tls,
         "brevo_api_key": brevo_api_key,
         "resend_api_key": resend_api_key,
+        "resend_key_len": len(resend_api_key),
+        "resend_key_format_ok": resend_key_format_ok,
+        "resend_key_issue": resend_key_issue,
         "resend_from_email": email_from,
         "gmail_webhook_url": gmail_webhook_url,
         "gmail_webhook_secret": gmail_webhook_secret,
@@ -248,17 +700,77 @@ def get_smtp_config() -> Dict[str, Any]:
     }
 
 
-def get_safe_smtp_diagnostics() -> Dict[str, Any]:
-    """Return non-secret email provider diagnostics safe for Render server logs (never includes secrets or OTPs)."""
+def get_safe_smtp_diagnostics(probe_live: bool = False) -> Dict[str, Any]:
+    """Return structured, secret-free email provider diagnostics safe for startup & Render logs."""
     cfg = get_smtp_config()
+    bare_email_from = cfg.get("resend_from_bare") or (_extract_bare_email(cfg["email_from_raw"]) if cfg.get("email_from_raw") else "")
+    bare_from = _extract_bare_email(cfg["from_email"]) if cfg["from_email"] else ""
+
+    api_key_present = bool(cfg["resend_api_key"])
+    from_email_present = bool(cfg.get("email_from_raw"))
+    resend_configured = bool(api_key_present and cfg["resend_key_format_ok"] and cfg["resend_from_can_send"])
+
+    api_auth_valid = "UNKNOWN"
+    domain_verified = "UNKNOWN"
+    delivery_mode = "UNAVAILABLE"
+
+    if not resend_configured:
+        delivery_mode = "UNAVAILABLE"
+        if cfg["resend_from_mode"] in ("unavailable", "testing_restricted"):
+            domain_verified = "FALSE"
+        if api_key_present and not cfg["resend_key_format_ok"]:
+            api_auth_valid = "FALSE"
+    elif cfg["resend_from_mode"] == "testing_restricted":
+        delivery_mode = "TESTING"
+        domain_verified = "FALSE"
+    else:
+        delivery_mode = "PRODUCTION_UNVERIFIED"
+        domain_verified = "UNKNOWN"
+
+    if probe_live and api_key_present:
+        sender_dom = cfg.get("resend_from_domain", "") if cfg["resend_from_mode"] == "configured" else ""
+        probe = probe_resend_api_key(cfg["resend_api_key"], sender_domain=sender_dom)
+        if probe.get("valid") is True:
+            api_auth_valid = "TRUE"
+            if cfg["resend_from_mode"] == "testing_restricted":
+                domain_verified = "FALSE"
+                delivery_mode = "TESTING"
+            elif probe.get("domain_verified") is True:
+                domain_verified = "TRUE"
+                delivery_mode = "PRODUCTION"
+            else:
+                domain_verified = "UNKNOWN"
+                delivery_mode = "PRODUCTION_UNVERIFIED"
+        elif probe.get("valid") is False:
+            if probe.get("domain_verified") is False:
+                api_auth_valid = "TRUE"
+                domain_verified = "FALSE"
+                delivery_mode = "PRODUCTION_UNVERIFIED"
+            else:
+                api_auth_valid = "FALSE"
+                delivery_mode = "UNAVAILABLE"
+
+    production_ready = bool(resend_configured and domain_verified == "TRUE" and api_auth_valid != "FALSE")
+
     return {
         "email_provider": cfg["email_provider"],
-        "resend_configured": bool(cfg["resend_api_key"]),
-        "email_from_masked": mask_email(cfg["email_from"]) if cfg["email_from"] else "(default: onboarding@resend.dev)",
+        "resend_api_key_present": api_key_present,
+        "resend_from_email_present": from_email_present,
+        "resend_configured": resend_configured,
+        "resend_api_auth_valid": api_auth_valid,
+        "resend_domain_verified": domain_verified,
+        "resend_delivery_mode": delivery_mode,
+        "resend_production_ready": production_ready,
+        "resend_key_len": cfg["resend_key_len"],
+        "resend_key_format_ok": cfg["resend_key_format_ok"],
+        "resend_key_issue": cfg["resend_key_issue"],
+        "resend_from_ok": cfg["resend_from_ok"],
+        "resend_from_can_send": cfg["resend_from_can_send"],
+        "email_from_masked": mask_email(bare_email_from) if bare_email_from else "(unset)",
         "host": cfg["host"] or "(unset)",
         "port": cfg["port"],
         "username_masked": mask_email(cfg["username"]) if cfg["username"] else "(unset)",
-        "from_email_masked": mask_email(cfg["from_email"]) if cfg["from_email"] else "(unset)",
+        "from_email_masked": mask_email(bare_from) if bare_from else "(unset)",
         "password_configured": bool(cfg["password"]),
         "password_length": len(cfg["password"]),
         "use_tls": cfg["use_tls"],
@@ -310,28 +822,111 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
 
     tw_sid = _cfg("TWILIO_ACCOUNT_SID")
     tw_tok = _cfg("TWILIO_AUTH_TOKEN")
-    tw_num = _cfg("TWILIO_FROM_NUMBER")
+    tw_num = _cfg("TWILIO_FROM_NUMBER") or _cfg("TWILIO_PHONE_NUMBER")
     tw_msid = _cfg("TWILIO_MESSAGING_SERVICE_SID")
     tw_verify = _cfg("TWILIO_VERIFY_SERVICE_SID")
     tw_sender = tw_verify or tw_msid or tw_num
     tw_tok_valid = bool(tw_tok and tw_tok != tw_sid and not tw_tok.startswith("AC"))
+    tw_sender_valid, tw_sender_err = _is_valid_twilio_sender(tw_verify, tw_msid, tw_num)
 
     supabase_auth_ready = bool(supabase_url and supabase_anon)
     supabase_admin_ready = bool(supabase_auth_ready and supabase_srv)
     smtp_ready = bool(smtp_cfg["ready"])
-    twilio_ready = bool(tw_sid and tw_tok_valid and tw_sender)
+    twilio_ready = bool(tw_sid and tw_tok_valid and tw_sender_valid)
 
     live_settings = probe_supabase_auth_settings(supabase_url, supabase_anon) if (probe_live and supabase_auth_ready) else None
 
     email_missing: List[str] = list(smtp_cfg["missing"])
+    email_error = ""
+    email_state = "available_for_production" if smtp_ready else "unavailable"
+    email_production_ready = bool(smtp_ready and email_provider != "resend")
+    resend_live_probe = None
+
+    if email_provider == "resend":
+        if not smtp_cfg["resend_key_format_ok"]:
+            smtp_ready = False
+            email_state = "unavailable"
+            probe_fmt = probe_resend_api_key(smtp_cfg["resend_api_key"])
+            email_error = probe_fmt.get("error", "RESEND_API_KEY format is invalid.")
+        elif not smtp_cfg["resend_from_can_send"]:
+            smtp_ready = False
+            email_state = "unavailable"
+            email_error = smtp_cfg["resend_from_error"]
+        else:
+            if smtp_cfg["resend_from_mode"] == "testing_restricted":
+                email_state = "testing_restricted"
+                email_error = smtp_cfg["resend_from_error"]
+            else:
+                email_state = "configured"
+            if probe_live:
+                sender_dom = smtp_cfg.get("resend_from_domain", "") if smtp_cfg["resend_from_mode"] == "configured" else ""
+                resend_live_probe = probe_resend_api_key(
+                    smtp_cfg["resend_api_key"],
+                    sender_domain=sender_dom,
+                )
+                if resend_live_probe.get("valid") is False:
+                    smtp_ready = False
+                    email_state = "domain_not_verified" if resend_live_probe.get("domain_verified") is False else "unavailable"
+                    email_error = resend_live_probe.get("error", "Resend API authentication failed.")
+                elif resend_live_probe.get("domain_verified") is True and smtp_cfg["resend_from_mode"] == "configured":
+                    email_state = "available_for_production"
+                    email_production_ready = True
+                elif smtp_cfg["resend_from_mode"] == "configured":
+                    # Sending-only key cannot list /domains; distinguish Configured from verified Production Available
+                    email_state = "configured"
 
     sms_missing: List[str] = []
     if not tw_sid:
         sms_missing.append("TWILIO_ACCOUNT_SID")
     if not tw_tok_valid:
         sms_missing.append("TWILIO_AUTH_TOKEN (must be your Twilio secret Auth Token, not Account SID)")
-    if not tw_sender:
-        sms_missing.append("TWILIO_VERIFY_SERVICE_SID (VA...) or TWILIO_FROM_NUMBER / TWILIO_MESSAGING_SERVICE_SID")
+    if not tw_sender_valid:
+        sms_missing.append("TWILIO_VERIFY_SERVICE_SID (VA...) or TWILIO_PHONE_NUMBER / TWILIO_MESSAGING_SERVICE_SID")
+
+    sms_provider_mode = "twilio_verify" if tw_verify else ("twilio_messaging" if tw_msid else ("twilio_sms" if tw_num else "none"))
+    sms_state = "configuration_required" if (tw_sid and tw_tok_valid) else "unavailable"
+    sms_error = tw_sender_err if (tw_sid and tw_tok_valid and not tw_sender_valid) else ""
+    sms_notice = ""
+    sms_account_type = ""
+    sms_verify_service_valid: Optional[bool] = None
+    sms_is_trial = False
+    sms_verified_recipient_required = False
+    sms_insufficient_balance = False
+    sms_production_ready = False
+    twilio_live_probe = None
+    if twilio_ready and probe_live:
+        twilio_live_probe = probe_twilio_account(
+            tw_sid,
+            tw_tok,
+            has_verify_service=bool(tw_verify),
+            verify_service_sid=tw_verify,
+        )
+        sms_account_type = str(twilio_live_probe.get("account_type") or "")
+        sms_verify_service_valid = twilio_live_probe.get("verify_service_valid")
+        sms_is_trial = bool(twilio_live_probe.get("is_trial"))
+        sms_verified_recipient_required = bool(twilio_live_probe.get("verified_recipient_required"))
+        sms_insufficient_balance = bool(twilio_live_probe.get("insufficient_balance"))
+        sms_production_ready = bool(twilio_live_probe.get("production_ready"))
+        sms_notice = str(twilio_live_probe.get("notice") or "")
+        probe_state = str(twilio_live_probe.get("state") or "configuration_required")
+        if probe_state == "available":
+            sms_state = "available"
+            sms_error = ""
+        elif probe_state == "trial_restricted":
+            sms_state = "trial_restricted"
+            sms_error = twilio_live_probe.get("error", "")
+        elif probe_state == "restricted":
+            sms_state = "restricted"
+            sms_error = twilio_live_probe.get("error", "")
+        elif probe_state == "configuration_required":
+            sms_state = "configuration_required"
+            sms_error = twilio_live_probe.get("error", "")
+        elif twilio_live_probe.get("valid") is False:
+            twilio_ready = False
+            sms_state = "unavailable"
+            sms_error = twilio_live_probe.get("error", "Twilio authentication failed.")
+        else:
+            sms_state = "configuration_required"
 
     email_otp_ready = bool(smtp_ready)
     sms_otp_ready = bool(twilio_ready)
@@ -349,20 +944,41 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
         if env_key == "TWILIO_FROM_NUMBER":
             if not tw_sender:
                 missing_keys.append("TWILIO_FROM_NUMBER / TWILIO_MESSAGING_SERVICE_SID")
+        elif env_key == "RESEND_FROM_EMAIL":
+            if not (_cfg("RESEND_FROM_EMAIL") or _cfg("EMAIL_FROM")):
+                missing_keys.append("RESEND_FROM_EMAIL")
         elif not _cfg(env_key):
             missing_keys.append(env_key)
+
+    email_label_map = {
+        "available_for_production": "Email Available (Production)" if email_provider == "resend" else "Email Available",
+        "configured": "Email Configured (Verify Domain)",
+        "testing_restricted": "Testing Restricted (Resend Sandbox)",
+        "domain_not_verified": "Domain Not Verified",
+        "unavailable": "Email Unavailable",
+    }
+    sms_label_map = {
+        "available": "SMS Available",
+        "trial_restricted": "SMS Trial (Verified Only)",
+        "restricted": "SMS Restricted",
+        "configuration_required": "SMS Configuration Required",
+        "unavailable": "SMS Unavailable",
+    }
 
     return {
         "supabase_auth_configured": supabase_auth_ready,
         "supabase_admin_configured": supabase_admin_ready,
         "smtp_configured": smtp_ready,
-        "resend_configured": bool(smtp_cfg["resend_api_key"]),
-        "email_from_configured": bool(smtp_cfg["email_from"]),
+        "resend_configured": bool(smtp_cfg["resend_api_key"] and smtp_cfg["resend_key_format_ok"] and smtp_cfg["resend_from_can_send"]),
+        "email_from_configured": bool(smtp_cfg["resend_from_can_send"]),
         "email_provider": email_provider,
         "twilio_configured": twilio_ready,
         "email_otp_ready": email_otp_ready,
+        "email_production_ready": email_production_ready,
         "sms_otp_ready": sms_otp_ready,
         "supabase_live_settings": live_settings,
+        "resend_live_probe": resend_live_probe,
+        "twilio_live_probe": twilio_live_probe,
         "channels": {
             "supabase": {
                 "ready": supabase_admin_ready,
@@ -371,22 +987,30 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
             },
             "email_otp": {
                 "ready": email_otp_ready,
+                "production_ready": email_production_ready,
+                "state": email_state,
                 "provider": email_provider,
-                "label": (
-                    "Email Available (Resend API)"
-                    if email_provider == "resend"
-                    else ("Email Available" if email_otp_ready else "Email Unavailable")
-                ),
+                "label": email_label_map.get(email_state, "Email Unavailable"),
                 "missing": email_missing,
+                "error": email_error,
             },
             "sms_otp": {
                 "ready": sms_otp_ready,
-                "label": (
-                    "SMS Available (Twilio Verify)"
-                    if (sms_otp_ready and tw_verify)
-                    else ("SMS Available" if sms_otp_ready else "SMS Unavailable")
-                ),
+                "provider": sms_provider_mode,
+                "sender_phone_required": not bool(tw_verify),
+                "account_type": sms_account_type,
+                "verify_service_valid": sms_verify_service_valid,
+                "geo_permissions_managed_in_console": True,
+                "production_ready": sms_production_ready,
+                "credentials_configured": bool(tw_sid and tw_tok_valid and tw_sender_valid),
+                "is_trial_account": sms_is_trial,
+                "verified_recipient_required": sms_verified_recipient_required,
+                "insufficient_balance": sms_insufficient_balance,
+                "state": sms_state,
+                "label": sms_label_map.get(sms_state, "SMS Unavailable"),
                 "missing": sms_missing,
+                "error": sms_error,
+                "notice": sms_notice,
             },
         },
         "gemini_configured": bool(_cfg("GEMINI_API_KEY")),

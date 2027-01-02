@@ -3445,14 +3445,15 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert st_no_resend["sms_otp_ready"] is True
     assert st_no_resend["channels"]["email_otp"]["label"] == "Email Unavailable"
     assert "RESEND_API_KEY" in st_no_resend["channels"]["email_otp"]["missing"]
-    assert "SMS Available" in st_no_resend["channels"]["sms_otp"]["label"]
+    assert st_no_resend["channels"]["sms_otp"]["state"] == "configuration_required"
+    assert st_no_resend["channels"]["sms_otp"]["label"] == "SMS Configuration Required"
 
     send_unavail = client.post("/api/auth/otp/email/send-inline", json={"email": "renderfree@gmail.com"})
     assert send_unavail.status_code == 503
     assert "RESEND_API_KEY" in send_unavail.get_json()["error"]
     assert "Outbound SMTP port 587 timed out" not in send_unavail.get_json()["error"]
 
-    # 2. Placeholder RESEND_API_KEY from .env.example is rejected (never treated as active)
+    # 2. Placeholder & truncated/masked RESEND_API_KEY values are rejected (never treated as active)
     app.config.update(
         RESEND_API_KEY="re_your_actual_api_key",
         EMAIL_FROM="Agentic AI Event Planner <verified-email@yourdomain.com>",
@@ -3461,10 +3462,133 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert st_placeholder["email_otp_ready"] is False
     assert st_placeholder["resend_configured"] is False
 
-    # 3. With real RESEND_API_KEY + EMAIL_FROM configured on Render -> Email Available (Resend API) + HTTPS port 443 delivery
+    app.config.update(RESEND_API_KEY="re_masked...")
+    st_masked = client.get("/api/auth/provider-status").get_json()
+    assert st_masked["email_otp_ready"] is False
+    assert "truncated or masked" in st_masked["channels"]["email_otp"]["error"].lower()
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "masked@gmail.com"}).status_code == 503
+
+    # 2b. Resend onboarding@resend.dev is accurately reported as 'testing_restricted' (never 'available_for_production'), while @gmail.com is 'unavailable'
     app.config.update(
-        RESEND_API_KEY="re_test_secret_key_9999",
-        EMAIL_FROM="Agentic AI Event Planner <onboarding@resend.dev>",
+        RESEND_API_KEY="re_1234567890_abcdef1234567890",
+        RESEND_FROM_EMAIL="Agentic AI Event Planner <onboarding@resend.dev>",
+        EMAIL_FROM="",
+    )
+    st_sandbox = client.get("/api/auth/provider-status").get_json()
+    assert st_sandbox["channels"]["email_otp"]["state"] == "testing_restricted"
+    assert st_sandbox["channels"]["email_otp"]["production_ready"] is False
+    assert "Testing Restricted" in st_sandbox["channels"]["email_otp"]["label"]
+    assert "onboarding@resend.dev" in st_sandbox["channels"]["email_otp"]["error"]
+
+    # Missing sender address produces clear configuration error (503)
+    app.config.update(RESEND_FROM_EMAIL="", EMAIL_FROM="")
+    st_no_from = client.get("/api/auth/provider-status").get_json()
+    assert st_no_from["channels"]["email_otp"]["state"] == "unavailable"
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "nosender@gmail.com"}).status_code == 503
+
+    app.config.update(RESEND_FROM_EMAIL="", EMAIL_FROM="pallapuanusha21@gmail.com")
+    st_gmail_from = client.get("/api/auth/provider-status").get_json()
+    assert st_gmail_from["email_otp_ready"] is False
+    assert st_gmail_from["channels"]["email_otp"]["state"] == "unavailable"
+    assert "gmail.com" in st_gmail_from["channels"]["email_otp"]["error"].lower()
+
+    # 2c. Live provider probe checks Resend API key + verified domain AND Twilio Trial (restricted) vs Full (available)
+    from backend.services.config_service import _RESEND_PROBE_CACHE, _TWILIO_PROBE_CACHE
+    _RESEND_PROBE_CACHE.clear()
+    _TWILIO_PROBE_CACHE.clear()
+
+    class FakeProbeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+        def json(self):
+            return self._payload
+
+    probe_state = {"mode": "invalid", "twilio_type": "Trial"}
+
+    def fake_probe_get(url, headers=None, auth=None, timeout=4):
+        if "api.resend.com/domains" in url:
+            if probe_state["mode"] == "sending_ok":
+                return FakeProbeResp(401, {"name": "restricted_api_key", "message": "This API key is restricted to only send emails"})
+            if probe_state["mode"] == "domain_unverified":
+                return FakeProbeResp(200, {"data": [{"name": "eventplanner.org", "status": "pending"}]})
+            if probe_state["mode"] == "domain_verified":
+                return FakeProbeResp(200, {"data": [{"name": "eventplanner.org", "status": "verified"}]})
+            return FakeProbeResp(401, {"name": "validation_error", "message": "API key is invalid"})
+        if "verify.twilio.com/v2/Services/" in url:
+            if probe_state.get("verify_status", 200) != 200:
+                return FakeProbeResp(probe_state["verify_status"], {"message": "Not found"})
+            return FakeProbeResp(200, {"sid": "VA_TEST_VERIFY_SID_MOCK", "friendly_name": "Agentic AI Event Planner", "code_length": 6})
+        if "api.twilio.com" in url and url.endswith("/Balance.json"):
+            return FakeProbeResp(200, {"balance": probe_state.get("twilio_balance", "10.00"), "currency": "USD"})
+        if "api.twilio.com" in url:
+            return FakeProbeResp(200, {"status": "active", "type": probe_state["twilio_type"]})
+        return FakeProbeResp(200, {})
+
+    monkeypatch.setattr("backend.services.config_service.requests.get", fake_probe_get)
+
+    # Accidental 'Bearer ' prefix pasted into Render is automatically stripped
+    app.config.update(
+        RESEND_API_KEY="Bearer re_1234567890_abcdef1234567890",
+        RESEND_FROM_EMAIL="Agentic AI Event Planner <noreply@eventplanner.org>",
+        EMAIL_FROM="",
+    )
+    st_revoked = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_revoked["email_otp_ready"] is False
+    assert st_revoked["channels"]["email_otp"]["state"] == "unavailable"
+    assert st_revoked["channels"]["sms_otp"]["state"] == "available"
+    assert st_revoked["channels"]["sms_otp"]["label"] == "SMS Available"
+    assert st_revoked["channels"]["sms_otp"]["production_ready"] is False
+    assert st_revoked["channels"]["sms_otp"]["sender_phone_required"] is False
+    assert st_revoked["channels"]["sms_otp"]["is_trial_account"] is True
+    assert st_revoked["channels"]["sms_otp"]["verify_service_valid"] is True
+    assert "Trial" in st_revoked["channels"]["sms_otp"]["notice"]
+    assert "invalid or revoked" in st_revoked["channels"]["email_otp"]["error"].lower()
+
+    # Invalid/missing Twilio Verify Service SID (404) marks SMS Unavailable
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["verify_status"] = 404
+    st_bad_verify = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_bad_verify["sms_otp_ready"] is False
+    assert st_bad_verify["channels"]["sms_otp"]["state"] == "unavailable"
+    probe_state["verify_status"] = 200
+    _TWILIO_PROBE_CACHE.clear()
+
+    _RESEND_PROBE_CACHE.clear()
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["mode"] = "sending_ok"
+    st_configured = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_configured["channels"]["email_otp"]["state"] == "configured"
+    assert st_configured["channels"]["email_otp"]["production_ready"] is False
+
+    _RESEND_PROBE_CACHE.clear()
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["mode"] = "domain_unverified"
+    st_unver_dom = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_unver_dom["email_otp_ready"] is False
+    assert st_unver_dom["channels"]["email_otp"]["state"] == "domain_not_verified"
+    assert "not verified in resend" in st_unver_dom["channels"]["email_otp"]["error"].lower()
+
+    _RESEND_PROBE_CACHE.clear()
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["mode"] = "domain_verified"
+    probe_state["twilio_type"] = "Full"
+    st_live_ok = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_live_ok["email_otp_ready"] is True
+    assert st_live_ok["channels"]["email_otp"]["state"] == "available_for_production"
+    assert st_live_ok["channels"]["email_otp"]["production_ready"] is True
+    assert st_live_ok["channels"]["sms_otp"]["state"] == "available"
+    assert st_live_ok["channels"]["sms_otp"]["label"] == "SMS Available"
+    assert st_live_ok["channels"]["sms_otp"]["production_ready"] is True
+    assert st_live_ok["channels"]["sms_otp"]["is_trial_account"] is False
+    assert st_live_ok["channels"]["email_otp"]["label"] == "Email Available (Production)"
+
+    # 3. With real RESEND_API_KEY (even with accidental RESEND_API_KEY= prefix) + verified-domain RESEND_FROM_EMAIL -> HTTPS port 443 delivery
+    app.config.update(
+        RESEND_API_KEY="RESEND_API_KEY=re_test_secret_key_999900001111",
+        RESEND_FROM_EMAIL="Agentic AI Event Planner <noreply@eventplanner.org>",
+        EMAIL_FROM="",
     )
 
     st_ready = client.get("/api/auth/provider-status").get_json()
@@ -3472,7 +3596,8 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert st_ready["resend_configured"] is True
     assert st_ready["email_from_configured"] is True
     assert st_ready["email_provider"] == "resend"
-    assert st_ready["channels"]["email_otp"]["label"] == "Email Available (Resend API)"
+    assert st_ready["channels"]["email_otp"]["state"] == "configured"
+    assert st_ready["channels"]["email_otp"]["label"] == "Email Configured (Verify Domain)"
     assert st_ready["sms_otp_ready"] is True
 
     https_requests = []
@@ -3490,9 +3615,23 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
 
     def fake_https_post(url, headers=None, json=None, data=None, auth=None, timeout=15):
         if "verify.twilio.com" in url and url.endswith("/Verifications"):
+            to_val = (data or {}).get("To", "")
+            if to_val == "+917093659109":
+                return FakeHttpsResp(400, {"code": 21608, "message": "During trial, the recipient must be a verified tester."})
+            if to_val == "+919000000001":
+                return FakeHttpsResp(403, {"code": 60605, "message": "The destination phone number has been blocked by Verify Geo-Permissions."})
+            if to_val == "+919000000002":
+                return FakeHttpsResp(400, {"code": 20005, "message": "Account has insufficient balance."})
+            if to_val == "+919000000003":
+                return FakeHttpsResp(201, {"sid": "VEFAIL", "status": "failed"})
             return FakeHttpsResp(201, {"sid": "VE001", "status": "pending"})
         if "verify.twilio.com" in url and url.endswith("/VerificationCheck"):
-            ok = (data or {}).get("Code") == "112233"
+            code_val = (data or {}).get("Code")
+            if code_val == "999999":
+                return FakeHttpsResp(404, {"code": 20404, "message": "The requested resource was not found"})
+            if code_val == "888888":
+                return FakeHttpsResp(429, {"code": 60202, "message": "Max check attempts reached"})
+            ok = code_val == "112233"
             return FakeHttpsResp(200, {"status": "approved" if ok else "pending", "valid": ok})
         https_requests.append((url, headers or {}, json or {}))
         if fail_mode["status"] != 200:
@@ -3506,20 +3645,62 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert rs_resp.status_code == 200
     assert rs_resp.get_json()["success"] is True
     assert https_requests[-1][0] == "https://api.resend.com/emails"
-    assert https_requests[-1][1]["Authorization"] == "Bearer re_test_secret_key_9999"
-    assert https_requests[-1][2]["from"] == "Agentic AI Event Planner <onboarding@resend.dev>"
+    assert https_requests[-1][1]["Authorization"] == "Bearer re_test_secret_key_999900001111"
+    assert https_requests[-1][2]["from"] == "Agentic AI Event Planner <noreply@eventplanner.org>"
     rs_otp = re.search(r"OTP\) is:\s*(\d{6})", https_requests[-1][2]["text"]).group(1)
 
     captured = capsys.readouterr()
     assert "[EMAIL OTP HTTPS SENT] provider=resend" in captured.out
-    assert "re_test_secret_key_9999" not in captured.out
+    assert "re_test_secret_key_999900001111" not in captured.out
     assert rs_otp not in captured.out
+
+    # Incorrect OTP is rejected clearly, then correct OTP verifies, reuse is blocked, and registration completes
+    wrong_otp = client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "resend.student@gmail.com", "otp": "000000"},
+    )
+    assert wrong_otp.status_code == 400
+    assert "Incorrect OTP" in wrong_otp.get_json()["error"]
 
     assert client.post(
         "/api/auth/otp/email/verify-inline",
         json={"email": "resend.student@gmail.com", "otp": rs_otp},
     ).status_code == 200
     assert "Expires in 5 minutes" in https_requests[-1][2]["html"]
+
+    # Reuse of already-verified OTP is strictly rejected
+    reuse_otp = client.post(
+        "/api/auth/otp/email/verify-inline",
+        json={"email": "resend.student@gmail.com", "otp": rs_otp},
+    )
+    assert reuse_otp.status_code == 400
+    assert "already been verified" in reuse_otp.get_json()["error"].lower()
+
+    reg_ok = client.post(
+        "/api/auth/register",
+        json={
+            "verification_method": "email",
+            "full_name": "Resend Verified User",
+            "email": "resend.student@gmail.com",
+            "organization": "AI Lab",
+            "password": "StrongPassword123!",
+            "confirm_password": "StrongPassword123!",
+        },
+    )
+    assert reg_ok.status_code == 201
+    assert reg_ok.get_json()["user"]["is_verified"] is True
+
+    # Login after registration succeeds cleanly
+    client.post("/api/auth/logout")
+    login_ok = client.post(
+        "/api/auth/login",
+        json={"identifier": "resend.student@gmail.com", "password": "StrongPassword123!"},
+    )
+    assert login_ok.status_code == 200
+
+    # Invalid email and invalid mobile number are rejected clearly (400)
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "not-an-email"}).status_code == 400
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "12345"}).status_code == 400
 
     # 3b. Verify 60s resend cooldown, attempt limit, and 5-minute expiry enforcement on Resend OTP
     from datetime import timedelta
@@ -3531,9 +3712,21 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert early_resend.status_code == 429
     assert early_resend.get_json()["retry_after_seconds"] >= 1
 
+    # Simulate cooldown elapsed -> Resend OTP succeeds cleanly with a fresh 6-digit OTP
+    with app.app_context():
+        ch_cool = OtpChallenge.query.filter_by(channel="email", target="cooldown.user@gmail.com").first()
+        ch_cool.resend_available_at = ch_cool.created_at - timedelta(seconds=1)
+        db.session.commit()
+    resend_ok = client.post("/api/auth/otp/email/send-inline", json={"email": "cooldown.user@gmail.com"})
+    assert resend_ok.status_code == 200
+
     # Simulate expiry after 5 minutes -> verify rejected as expired
     with app.app_context():
-        ch_exp = OtpChallenge.query.filter_by(channel="email", target="cooldown.user@gmail.com").first()
+        ch_exp = (
+            OtpChallenge.query.filter_by(channel="email", target="cooldown.user@gmail.com")
+            .order_by(OtpChallenge.created_at.desc())
+            .first()
+        )
         ch_exp.expires_at = ch_exp.created_at - timedelta(seconds=1)
         db.session.commit()
     expired_resp = client.post(
@@ -3543,28 +3736,266 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert expired_resp.status_code == 400
     assert "expired" in expired_resp.get_json()["error"].lower()
 
-    # 4. Resend API error returns clear meaningful error message (never leaks API key)
+    # 4. Exact HTTP status mapping: 401 (invalid API key), 403 (testing/domain restriction), 429 (rate limit), 502 (upstream 5xx)
     fail_mode["status"] = 401
     fail_mode["msg"] = "API key is invalid"
     bad_key = client.post("/api/auth/otp/email/send-inline", json={"email": "failuser@gmail.com"})
-    assert bad_key.status_code == 502
+    assert bad_key.status_code == 401
+    assert bad_key.get_json()["error_code"] == "email_provider_auth_failed"
     assert "Resend API authentication failed" in bad_key.get_json()["error"]
-    assert "re_test_secret_key_9999" not in bad_key.get_json()["error"]
+    assert "re_test_secret_key_999900001111" not in bad_key.get_json()["error"]
+
+    fail_mode["status"] = 403
+    fail_mode["msg"] = "You can only send testing emails to your own email address."
+    test_only_403 = client.post("/api/auth/otp/email/send-inline", json={"email": "other403@gmail.com"})
+    assert test_only_403.status_code == 403
+    assert test_only_403.get_json()["error_code"] == "resend_testing_restricted"
+    assert test_only_403.get_json()["provider_state"] == "testing_restricted"
+    assert test_only_403.get_json()["upstream_status"] == 403
+
+    fail_mode["status"] = 403
+    fail_mode["msg"] = "The eventplanner.org domain is not verified."
+    unver_send = client.post("/api/auth/otp/email/send-inline", json={"email": "nellaindu41@gmail.com"})
+    assert unver_send.status_code == 403
+    assert unver_send.get_json()["error_code"] == "resend_domain_not_verified"
+    assert unver_send.get_json()["provider_state"] == "domain_not_verified"
+    with app.app_context():
+        assert OtpChallenge.query.filter_by(channel="email", target="nellaindu41@gmail.com").first() is None
+
+    fail_mode["status"] = 429
+    fail_mode["msg"] = "Too many requests"
+    rate_429 = client.post("/api/auth/otp/email/send-inline", json={"email": "rate429@gmail.com"})
+    assert rate_429.status_code == 429
+
+    fail_mode["status"] = 503
+    fail_mode["msg"] = "Resend temporarily unavailable"
+    up_502 = client.post("/api/auth/otp/email/send-inline", json={"email": "up502@gmail.com"})
+    assert up_502.status_code == 502
+    assert up_502.get_json()["error_code"] == "email_upstream_error"
     fail_mode["status"] = 200
 
-    # 4. Twilio SMS OTP workflow remains completely functional alongside Resend Email OTP
-    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919876543210"}).status_code == 200
-    assert client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+919876543210", "otp": "112233"}).status_code == 200
+    # 4b. Twilio SMS OTP workflow: unverified trial recipient returns 403 restricted error, zero balance marks SMS Unavailable, invalid +91 rejected
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+91123456"}).status_code == 400
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+911234567890"}).status_code == 400
 
-    # 5. Registration HTML has dynamic Email Available / SMS Available status and zero outdated SMTP warnings
-    reg_html = client.get("/register").get_data(as_text=True)
+    trial_block = client.post("/api/auth/otp/sms/send-inline", json={"phone": "7093659109"})
+    assert trial_block.status_code == 403
+    tb_json = trial_block.get_json()
+    assert tb_json["error_code"] == "twilio_trial_unverified"
+    assert tb_json["provider_state"] == "trial_restricted"
+
+    # Twilio Verify on active Trial account with Balance=0.0 shows SMS Available (operational) + clear trial notice
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["twilio_type"] = "Trial"
+    probe_state["twilio_balance"] = "0.0"
+    st_trial_verify_zero = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_trial_verify_zero["sms_otp_ready"] is True
+    assert st_trial_verify_zero["channels"]["sms_otp"]["state"] == "available"
+    assert st_trial_verify_zero["channels"]["sms_otp"]["label"] == "SMS Available"
+    assert st_trial_verify_zero["channels"]["sms_otp"]["production_ready"] is False
+    assert st_trial_verify_zero["channels"]["sms_otp"]["is_trial_account"] is True
+    assert st_trial_verify_zero["channels"]["sms_otp"]["verified_recipient_required"] is True
+    assert "Trial" in st_trial_verify_zero["channels"]["sms_otp"]["notice"]
+
+    _TWILIO_PROBE_CACHE.clear()
+    probe_state["twilio_type"] = "Full"
+    probe_state["twilio_balance"] = "0.0"
+    st_low_bal = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_low_bal["sms_otp_ready"] is True
+    assert st_low_bal["channels"]["sms_otp"]["state"] == "configuration_required"
+    assert st_low_bal["channels"]["sms_otp"]["label"] == "SMS Configuration Required"
+    assert st_low_bal["channels"]["sms_otp"]["insufficient_balance"] is True
+    probe_state["twilio_balance"] = "10.00"
+    _TWILIO_PROBE_CACHE.clear()
+
+    # Unauthorized destination country (Verify Geo-Permissions 60605) -> 403 SMS Restricted; insufficient balance (20005) -> 402; failed delivery -> 502
+    geo_err = client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919000000001"})
+    assert geo_err.status_code == 403
+    assert geo_err.get_json()["error_code"] == "twilio_geo_restricted"
+    assert geo_err.get_json()["provider_state"] == "restricted"
+    assert "geo permissions" in geo_err.get_json()["error"].lower()
+
+    bal_err = client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919000000002"})
+    assert bal_err.status_code == 402
+    assert bal_err.get_json()["provider_state"] == "configuration_required"
+
+    fail_deliv = client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919000000003"})
+    assert fail_deliv.status_code == 502
+    assert fail_deliv.get_json()["error_code"] == "twilio_delivery_failed"
+
+    # Verify /api/auth/otp/sms/delivery-status inspects queued / sent / delivered / failed / undelivered cleanly
+    delivery_statuses = ["queued", "sent", "delivered", "failed", "undelivered"]
+    idx_holder = {"i": 0}
+
+    def fake_delivery_get(url, auth=None, timeout=6):
+        st_name = delivery_statuses[idx_holder["i"]]
+        return FakeProbeResp(200, {"status": st_name, "error_code": 30008 if st_name in ("failed", "undelivered") else None, "error_message": "Unknown error" if st_name in ("failed", "undelivered") else ""})
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.requests.get", fake_delivery_get)
+    for i, expected_st in enumerate(delivery_statuses):
+        idx_holder["i"] = i
+        dr = client.get("/api/auth/otp/sms/delivery-status?message_sid=SM1234567890abcdef").get_json()
+        assert dr["delivery_status"] == expected_st
+        assert dr["delivery_confirmed"] is (expected_st == "delivered")
+        assert dr["failed"] is (expected_st in ("failed", "undelivered"))
+
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919876543210"}).status_code == 200
+    # Immediate duplicate SMS OTP request blocked by 60s resend cooldown (429)
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919876543210"}).status_code == 429
+    # Simulate cooldown elapsed -> Resend SMS OTP succeeds cleanly
+    with app.app_context():
+        sms_ch_cool = OtpChallenge.query.filter_by(channel="sms", target="+919876543210").first()
+        sms_ch_cool.resend_available_at = sms_ch_cool.created_at - timedelta(seconds=1)
+        db.session.commit()
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+919876543210"}).status_code == 200
+    # Incorrect OTP is rejected clearly, then valid OTP succeeds
+    sms_bad = client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+919876543210", "otp": "000000"})
+    assert sms_bad.status_code == 400
+    assert "Incorrect OTP" in sms_bad.get_json()["error"]
+    assert client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+919876543210", "otp": "112233"}).status_code == 200
+    # International E.164 mobile number (+1) supported seamlessly, plus Twilio Verify 20404 (expired) & 60202 (max attempts)
+    intl_sms = client.post("/api/auth/otp/sms/send-inline", json={"phone": "+1 415-555-2671"})
+    assert intl_sms.status_code == 200
+    assert intl_sms.get_json()["phone"] == "+14155552671"
+    tw_exp = client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+14155552671", "otp": "999999"})
+    assert tw_exp.status_code == 400
+    assert "expired" in tw_exp.get_json()["error"].lower()
+    assert client.post("/api/auth/otp/sms/send-inline", json={"phone": "+44 7700 900123"}).status_code == 200
+    tw_lock = client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+447700900123", "otp": "888888"})
+    assert tw_lock.status_code == 429
+    assert "maximum" in tw_lock.get_json()["error"].lower()
+    sms_reuse = client.post("/api/auth/otp/sms/verify-inline", json={"phone": "+919876543210", "otp": "112233"})
+    assert sms_reuse.status_code == 400
+    assert "already been used" in sms_reuse.get_json()["error"].lower()
+
+    app.config.update(TWILIO_VERIFY_SERVICE_SID="", TWILIO_FROM_NUMBER="", TWILIO_PHONE_NUMBER="+14155550199")
+    assert client.get("/api/auth/provider-status").get_json()["sms_otp_ready"] is True
+
+    # 5. Registration HTML has 5-state badges (Available / Configured / Testing Restricted / Domain Not Verified / Unavailable)
+    # 4c. Unrestricted HTTPS providers (Brevo / Gmail Webhook) automatically take priority over Resend testing-only sandbox on Render
+    app.config.update(
+        RESEND_API_KEY="re_1234567890_abcdef1234567890",
+        RESEND_FROM_EMAIL="Agentic AI Event Planner <onboarding@resend.dev>",
+        BREVO_API_KEY="xkeysib-live-brevo-key-1234567890",
+        SMTP_USERNAME="pallapuanusha21@gmail.com",
+    )
+    st_brevo = client.get("/api/auth/provider-status").get_json()
+    assert st_brevo["email_provider"] == "brevo"
+    assert st_brevo["channels"]["email_otp"]["state"] == "available_for_production"
+    assert st_brevo["channels"]["email_otp"]["production_ready"] is True
+
+    reg_html = app.test_client().get("/register").get_data(as_text=True)
     assert "Email Available" in reg_html
+    assert "Email Configured" in reg_html
+    assert "Testing Restricted" in reg_html
+    assert "Domain Not Verified" in reg_html
     assert "SMS Available" in reg_html
+    assert "SMS Trial (Verified Only)" in reg_html
+    assert "SMS Restricted" in reg_html
+    assert "SMS Configuration Required" in reg_html
     assert "Email Unavailable" in reg_html
     assert "SMS Unavailable" in reg_html
-    assert "Email OTP (Resend API)" in reg_html
+    assert "Email OTP (" in reg_html
     assert "Supabase Auth + SMTP" not in reg_html
     assert "Outbound SMTP port 587 timed out" not in reg_html
+
+
+def test_resend_startup_diagnostics_matrix(app, monkeypatch):
+    """Verify get_safe_smtp_diagnostics() accurately reports all Resend config, testing, auth, and verified-domain states without leaking secrets."""
+    from backend.services.config_service import _RESEND_PROBE_CACHE, get_safe_smtp_diagnostics
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+        def json(self):
+            return self._payload
+
+    probe_mode = {"mode": "invalid"}
+
+    def fake_get(url, headers=None, timeout=4):
+        if probe_mode["mode"] == "sending_ok":
+            return FakeResp(401, {"name": "restricted_api_key", "message": "This API key is restricted to only send emails"})
+        if probe_mode["mode"] == "verified_domain":
+            return FakeResp(200, {"data": [{"name": "eventplanner.org", "status": "verified"}]})
+        if probe_mode["mode"] == "unverified_domain":
+            return FakeResp(200, {"data": [{"name": "eventplanner.org", "status": "pending"}]})
+        return FakeResp(401, {"name": "validation_error", "message": "API key is invalid"})
+
+    monkeypatch.setattr("backend.services.config_service.requests.get", fake_get)
+
+    with app.app_context():
+        # 1. Missing API key
+        app.config.update(RESEND_API_KEY="", RESEND_FROM_EMAIL="", EMAIL_FROM="")
+        d_miss = get_safe_smtp_diagnostics(probe_live=False)
+        assert d_miss["resend_api_key_present"] is False
+        assert d_miss["resend_from_email_present"] is False
+        assert d_miss["resend_configured"] is False
+        assert d_miss["resend_delivery_mode"] == "UNAVAILABLE"
+        assert d_miss["resend_production_ready"] is False
+
+        # 2. Invalid API key (bad format + live 401)
+        app.config.update(RESEND_API_KEY="bad_key", RESEND_FROM_EMAIL="onboarding@resend.dev")
+        d_bad_fmt = get_safe_smtp_diagnostics(probe_live=False)
+        assert d_bad_fmt["resend_api_key_present"] is True
+        assert d_bad_fmt["resend_key_format_ok"] is False
+        assert d_bad_fmt["resend_configured"] is False
+        assert d_bad_fmt["resend_api_auth_valid"] == "FALSE"
+
+        _RESEND_PROBE_CACHE.clear()
+        probe_mode["mode"] = "invalid"
+        app.config.update(RESEND_API_KEY="re_invalid_key_1234567890123456", RESEND_FROM_EMAIL="onboarding@resend.dev")
+        d_bad_auth = get_safe_smtp_diagnostics(probe_live=True)
+        assert d_bad_auth["resend_api_auth_valid"] == "FALSE"
+        assert d_bad_auth["resend_delivery_mode"] == "UNAVAILABLE"
+        assert "re_invalid_key_1234567890123456" not in str(d_bad_auth)
+
+        # 3. Missing sender address
+        app.config.update(RESEND_API_KEY="re_valid_key_123456789012345678", RESEND_FROM_EMAIL="", EMAIL_FROM="")
+        d_no_from = get_safe_smtp_diagnostics(probe_live=False)
+        assert d_no_from["resend_api_key_present"] is True
+        assert d_no_from["resend_from_email_present"] is False
+        assert d_no_from["resend_configured"] is False
+        assert d_no_from["resend_delivery_mode"] == "UNAVAILABLE"
+
+        # 4. Testing sender address (onboarding@resend.dev) -> RESEND_CONFIGURED=True, TESTING, NOT production-ready
+        _RESEND_PROBE_CACHE.clear()
+        probe_mode["mode"] = "sending_ok"
+        app.config.update(
+            RESEND_API_KEY=' "re_valid_key_123456789012345678" ',
+            RESEND_FROM_EMAIL=' "Agentic AI Event Planner <onboarding@resend.dev>" ',
+        )
+        d_test = get_safe_smtp_diagnostics(probe_live=True)
+        assert d_test["resend_api_key_present"] is True
+        assert d_test["resend_from_email_present"] is True
+        assert d_test["resend_configured"] is True
+        assert d_test["resend_api_auth_valid"] == "TRUE"
+        assert d_test["resend_domain_verified"] == "FALSE"
+        assert d_test["resend_delivery_mode"] == "TESTING"
+        assert d_test["resend_production_ready"] is False
+        assert "onboarding@resend.dev" not in str(d_test)  # masked!
+
+        # 5. Verified domain sender address -> RESEND_CONFIGURED=True, DOMAIN_VERIFIED=TRUE, PRODUCTION, production_ready=True
+        _RESEND_PROBE_CACHE.clear()
+        probe_mode["mode"] = "verified_domain"
+        app.config.update(RESEND_FROM_EMAIL="Agentic AI Event Planner <noreply@eventplanner.org>")
+        d_prod = get_safe_smtp_diagnostics(probe_live=True)
+        assert d_prod["resend_configured"] is True
+        assert d_prod["resend_api_auth_valid"] == "TRUE"
+        assert d_prod["resend_domain_verified"] == "TRUE"
+        assert d_prod["resend_delivery_mode"] == "PRODUCTION"
+        assert d_prod["resend_production_ready"] is True
+
+        # 6. Unverified custom domain -> API auth valid, domain NOT verified, NOT production-ready
+        _RESEND_PROBE_CACHE.clear()
+        probe_mode["mode"] = "unverified_domain"
+        d_unver = get_safe_smtp_diagnostics(probe_live=True)
+        assert d_unver["resend_configured"] is True
+        assert d_unver["resend_api_auth_valid"] == "TRUE"
+        assert d_unver["resend_domain_verified"] == "FALSE"
+        assert d_unver["resend_delivery_mode"] == "PRODUCTION_UNVERIFIED"
+        assert d_unver["resend_production_ready"] is False
 
 
 
