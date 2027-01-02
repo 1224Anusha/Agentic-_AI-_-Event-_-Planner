@@ -37,42 +37,23 @@ def verify_configured_services(env_map: dict) -> None:
     else:
         print("  [SKIP] Supabase URL / Anon Key not configured.")
 
-    resend_key = (env_map.get("RESEND_API_KEY") or "").strip()
-    email_from = (env_map.get("RESEND_FROM_EMAIL") or env_map.get("EMAIL_FROM") or "").strip() or "onboarding@resend.dev"
-    if resend_key and "your_actual" not in resend_key.lower():
-        try:
-            rr = requests.get(
-                "https://api.resend.com/domains",
-                headers={"Authorization": f"Bearer {resend_key}"},
-                timeout=8,
-            )
-            if rr.status_code == 200:
-                print(f"  [OK] Resend API key verified (EMAIL_FROM={email_from}).")
-            elif rr.status_code == 401 and "restricted to only send emails" in rr.text.lower():
-                print(f"  [OK] Resend send-only API key recognized (EMAIL_FROM={email_from}).")
-            else:
-                print(f"  [FAIL] Resend API returned HTTP {rr.status_code}: {rr.text[:160]}")
-        except Exception as exc:
-            print(f"  [FAIL] Resend API unreachable: {type(exc).__name__}")
-    else:
-        print("  [SKIP] RESEND_API_KEY not configured (required for Render Free Tier Email OTP).")
-
-    smtp_host = (env_map.get("SMTP_HOST") or "").strip()
+    smtp_host = (env_map.get("SMTP_HOST") or "smtp.gmail.com").strip()
     smtp_port = int((env_map.get("SMTP_PORT") or "587").strip() or 587)
     smtp_user = (env_map.get("SMTP_USERNAME") or "").strip()
-    smtp_pass = (env_map.get("SMTP_PASSWORD") or "").strip()
+    smtp_pass = "".join((env_map.get("SMTP_PASSWORD") or "").strip().split())
     if smtp_host and smtp_user and smtp_pass:
         try:
             with smtplib.SMTP(smtp_host, smtp_port, timeout=8) as server:
                 server.ehlo()
                 if smtp_port in (587, 25):
                     server.starttls()
+                    server.ehlo()
                 server.login(smtp_user, smtp_pass)
-            print(f"  [OK] SMTP login verified for {smtp_host}:{smtp_port}.")
+            print(f"  [OK] Gmail SMTP login verified for {smtp_host}:{smtp_port} ({smtp_user}).")
         except Exception as exc:
-            print(f"  [FAIL] SMTP check failed ({smtp_host}:{smtp_port}): {exc}")
+            print(f"  [FAIL] SMTP check failed ({smtp_host}:{smtp_port}): {type(exc).__name__}")
     else:
-        print("  [SKIP] SMTP host/username/password incomplete.")
+        print("  [SKIP] SMTP_HOST / SMTP_USERNAME / SMTP_PASSWORD incomplete.")
 
     tw_sid = (env_map.get("TWILIO_ACCOUNT_SID") or "").strip()
     tw_tok = (env_map.get("TWILIO_AUTH_TOKEN") or "").strip()
