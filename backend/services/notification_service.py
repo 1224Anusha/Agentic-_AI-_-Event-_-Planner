@@ -27,17 +27,9 @@ def send_smtp_email(to_email: str, subject: str, body: str) -> bool:
     if not to_email:
         return False
 
-    # Prefer Resend HTTPS API (port 443 — works on Render Free Tier)
-    if smtp_cfg.get("resend_api_key"):
-        raw_from = (smtp_cfg.get("email_from") or "").strip()
-        bare_addr = raw_from.split("<", 1)[1].split(">", 1)[0].strip() if ("<" in raw_from and ">" in raw_from) else raw_from
-        domain = bare_addr.split("@", 1)[-1].lower() if "@" in bare_addr else ""
-        if not domain or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
-            from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
-        elif "<" in raw_from and ">" in raw_from:
-            from_header = raw_from
-        else:
-            from_header = f"Agentic AI Event Planner <{bare_addr}>"
+    # Prefer Resend HTTPS API when both API key and verified-domain EMAIL_FROM are configured
+    if smtp_cfg.get("resend_api_key") and smtp_cfg.get("resend_from_ok"):
+        from_header = smtp_cfg["resend_from_header"]
         try:
             resp = requests.post(
                 "https://api.resend.com/emails",

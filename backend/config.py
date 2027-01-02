@@ -26,6 +26,20 @@ def _clean_env_int(key: str, default: int) -> int:
     return default
 
 
+def _clean_resend_api_key(raw_key: str) -> str:
+    """Normalize RESEND_API_KEY: strip quotes, accidental 'RESEND_API_KEY=' or 'Bearer ' prefixes, and whitespace."""
+    cleaned = str(raw_key or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.upper().startswith("RESEND_API_KEY="):
+        cleaned = cleaned.split("=", 1)[1].strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return "".join(cleaned.split())
+
+
 def _clean_smtp_password(raw_password: str, smtp_host: str = "") -> str:
     """Normalize SMTP password: strip surrounding quotes/whitespace and remove Gmail App Password spaces."""
     cleaned = str(raw_password or "").strip()
@@ -79,9 +93,9 @@ class Config:
     SMTP_USE_TLS = _clean_env_str("SMTP_USE_TLS", "True").lower() in ("true", "1", "yes")
 
     # Resend HTTPS Email OTP Configuration (Port 443 — Primary for Render Free Tier & Production)
-    RESEND_API_KEY = _clean_env_str("RESEND_API_KEY", "")
-    EMAIL_FROM = _clean_env_str("EMAIL_FROM", "") or _clean_env_str("RESEND_FROM_EMAIL", "")
-    RESEND_FROM_EMAIL = EMAIL_FROM
+    RESEND_API_KEY = _clean_resend_api_key(os.environ.get("RESEND_API_KEY", ""))
+    RESEND_FROM_EMAIL = _clean_env_str("RESEND_FROM_EMAIL", "") or _clean_env_str("EMAIL_FROM", "")
+    EMAIL_FROM = RESEND_FROM_EMAIL
     BREVO_API_KEY = _clean_env_str("BREVO_API_KEY", "")
     GMAIL_WEBHOOK_URL = _clean_env_str("GMAIL_WEBHOOK_URL", "")
     GMAIL_WEBHOOK_SECRET = _clean_env_str("GMAIL_WEBHOOK_SECRET", "")
@@ -98,7 +112,8 @@ class Config:
     # Twilio SMS Provider Config (paired with Supabase Phone Auth)
     TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
     TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
-    TWILIO_FROM_NUMBER = os.environ.get("TWILIO_FROM_NUMBER", "").strip()
+    TWILIO_PHONE_NUMBER = os.environ.get("TWILIO_PHONE_NUMBER", "").strip()
+    TWILIO_FROM_NUMBER = os.environ.get("TWILIO_FROM_NUMBER", "").strip() or TWILIO_PHONE_NUMBER
     TWILIO_MESSAGING_SERVICE_SID = os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "").strip()
     TWILIO_VERIFY_SERVICE_SID = os.environ.get("TWILIO_VERIFY_SERVICE_SID", "").strip()
 
@@ -149,6 +164,7 @@ class TestConfig(Config):
     GMAIL_WEBHOOK_SECRET = ""
     TWILIO_ACCOUNT_SID = ""
     TWILIO_AUTH_TOKEN = ""
+    TWILIO_PHONE_NUMBER = ""
     TWILIO_FROM_NUMBER = ""
     TWILIO_MESSAGING_SERVICE_SID = ""
     TWILIO_VERIFY_SERVICE_SID = ""

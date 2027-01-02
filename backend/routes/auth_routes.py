@@ -341,21 +341,29 @@ def send_inline_email_otp():
 @auth_bp.post("/otp/email/verify-inline")
 def verify_inline_email_otp():
     """Verify inline 6-digit Email OTP submitted on the registration form."""
+    import sys
+
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
     otp_code = str(data.get("otp", "") or data.get("code", "")).strip()
     if not EMAIL_RE.match(email):
-        return jsonify({"error": "Valid email address is required."}), 400
+        return jsonify({"success": False, "error": "Valid email address is required."}), 400
 
     supa = SupabaseAuthService()
     try:
         res = supa.verify_inline_smtp_email_otp(email=email, otp_code=otp_code, ip_address=_client_ip())
     except AuthServiceError as exc:
         return _auth_err_response(exc)
+    except Exception as exc:
+        db.session.rollback()
+        err_name = type(exc).__name__
+        print(f"[EMAIL OTP VERIFY UNHANDLED ERROR] exception={err_name} email={mask_email(email)}", file=sys.stderr, flush=True)
+        return jsonify({"success": False, "error": "Unable to verify email OTP right now. Please try again."}), 500
 
     session["inline_verified_email"] = email
     return jsonify(
         {
+            "success": True,
             "message": "Email Verified Successfully",
             "verified": True,
             "email": email,
@@ -366,25 +374,39 @@ def verify_inline_email_otp():
 
 @auth_bp.post("/otp/sms/send-inline")
 def send_inline_sms_otp():
-    """Send real 6-digit SMS OTP via Twilio directly to the user's entered mobile number."""
+    """Send real 6-digit SMS OTP via Twilio directly to the user's entered mobile number (E.164)."""
+    import sys
+
     data = request.get_json(silent=True) or {}
     phone_e164, phone_err = normalize_e164_phone(str(data.get("phone", "") or data.get("mobile", "")).strip())
     if phone_err or not phone_e164:
-        return jsonify({"error": phone_err or "Please enter a valid mobile number first."}), 400
+        return jsonify({"success": False, "error": phone_err or "Please enter a valid mobile number first."}), 400
 
     existing = User.query.filter_by(phone=phone_e164, is_verified=True).first()
     if existing:
-        return jsonify({"error": "This mobile number is already registered and verified. Please sign in instead."}), 409
+        return jsonify({"success": False, "error": "This mobile number is already registered and verified. Please sign in instead."}), 409
 
     supa = SupabaseAuthService()
     try:
         ch, info = supa.send_inline_twilio_sms_otp(phone_e164=phone_e164, ip_address=_client_ip())
     except AuthServiceError as exc:
         return _auth_err_response(exc)
+    except Exception as exc:
+        db.session.rollback()
+        err_name = type(exc).__name__
+        print(f"[SMS OTP UNHANDLED ERROR] exception={err_name} phone={mask_phone(phone_e164)}", file=sys.stderr, flush=True)
+        return jsonify(
+            {
+                "success": False,
+                "error": f"Unable to send SMS OTP ({err_name}). Check server logs for details.",
+                "error_code": "sms_otp_internal_error",
+            }
+        ), 500
 
     session.pop("inline_verified_phone", None)
     return jsonify(
         {
+            "success": True,
             "message": f"SMS OTP sent to {mask_phone(phone_e164)}. Check your mobile messages.",
             "phone": phone_e164,
             "masked_phone": mask_phone(phone_e164),
@@ -397,25 +419,47 @@ def send_inline_sms_otp():
 @auth_bp.post("/otp/sms/verify-inline")
 def verify_inline_sms_otp():
     """Verify inline 6-digit Mobile SMS OTP submitted on the registration form."""
+    import sys
+
     data = request.get_json(silent=True) or {}
     phone_e164, phone_err = normalize_e164_phone(str(data.get("phone", "") or data.get("mobile", "")).strip())
     otp_code = str(data.get("otp", "") or data.get("code", "")).strip()
     if phone_err or not phone_e164:
-        return jsonify({"error": phone_err or "Valid mobile number is required."}), 400
+        return jsonify({"success": False, "error": phone_err or "Valid mobile number is required."}), 400
 
     supa = SupabaseAuthService()
     try:
         res = supa.verify_inline_twilio_sms_otp(phone_e164=phone_e164, otp_code=otp_code, ip_address=_client_ip())
     except AuthServiceError as exc:
         return _auth_err_response(exc)
+    except Exception as exc:
+        db.session.rollback()
+        err_name = type(exc).__name__
+        print(f"[SMS OTP VERIFY UNHANDLED ERROR] exception={err_name} phone={mask_phone(phone_e164)}", file=sys.stderr, flush=True)
+        return jsonify({"success": False, "error": "Unable to verify mobile OTP right now. Please try again."}), 500
 
     session["inline_verified_phone"] = phone_e164
     return jsonify(
         {
+            "success": True,
             "message": "Mobile Number Verified Successfully",
             **res,
         }
     ), 200
+
+
+@auth_bp.get("/otp/sms/delivery-status")
+def sms_delivery_status():
+    """Query actual Twilio delivery status (queued/sent/delivered/failed/undelivered) for a sent SMS OTP."""
+    msg_sid = str(request.args.get("message_sid", "")).strip()
+    ver_sid = str(request.args.get("verification_sid", "")).strip()
+    if not msg_sid and not ver_sid:
+        return jsonify({"error": "message_sid or verification_sid is required."}), 400
+    status_info = SupabaseAuthService().check_twilio_message_delivery(
+        message_sid=msg_sid,
+        verification_sid=ver_sid,
+    )
+    return jsonify(status_info), 200
 
 
 @auth_bp.get("/verification/status")

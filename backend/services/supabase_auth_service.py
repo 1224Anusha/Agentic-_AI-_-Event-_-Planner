@@ -812,28 +812,20 @@ class SupabaseAuthService:
     ) -> str:
         """Send Email OTP over HTTPS (port 443) via Resend API (primary), Brevo, or Gmail Apps Script webhook."""
         provider = smtp_cfg["https_provider"]
-        from_email = smtp_cfg.get("email_from") or smtp_cfg["from_email"] or smtp_cfg["username"] or "onboarding@resend.dev"
+        from_email = smtp_cfg.get("email_from") or smtp_cfg["from_email"] or smtp_cfg["username"] or ""
         resend_from_header = ""
         if provider == "resend":
-            raw_from = (smtp_cfg.get("email_from") or smtp_cfg.get("resend_from_email") or "").strip()
-            if raw_from:
-                # Extract bare address if formatted as "Display Name <addr@domain.com>"
-                bare_addr = raw_from
-                if "<" in raw_from and ">" in raw_from:
-                    bare_addr = raw_from.split("<", 1)[1].split(">", 1)[0].strip()
-                domain = bare_addr.split("@", 1)[-1].lower() if "@" in bare_addr else ""
-                if (not domain) or domain in ("gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com") or domain.endswith(".local"):
-                    from_email = "onboarding@resend.dev"
-                    resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
-                elif "<" in raw_from and ">" in raw_from:
-                    from_email = bare_addr
-                    resend_from_header = raw_from
-                else:
-                    from_email = bare_addr
-                    resend_from_header = f"Agentic AI Event Planner <{bare_addr}>"
-            else:
-                from_email = "onboarding@resend.dev"
-                resend_from_header = "Agentic AI Event Planner <onboarding@resend.dev>"
+            if not smtp_cfg.get("resend_from_can_send"):
+                err_msg = smtp_cfg.get("resend_from_error") or (
+                    "RESEND_FROM_EMAIL must be configured with a verified Resend domain."
+                )
+                _log_render_smtp(
+                    "error",
+                    f"[EMAIL OTP CONFIG ERROR] provider=resend invalid RESEND_FROM_EMAIL to={mask_email(to_email)}",
+                )
+                raise ProviderNotConfiguredError(err_msg, missing_services=["RESEND_FROM_EMAIL"])
+            from_email = smtp_cfg["resend_from_bare"]
+            resend_from_header = smtp_cfg["resend_from_header"]
         masked_recipient = mask_email(to_email)
         secrets_to_redact = [
             otp_code,
@@ -844,7 +836,8 @@ class SupabaseAuthService:
 
         _log_render_smtp(
             "info",
-            f"[EMAIL OTP HTTPS SEND] provider={provider} from={mask_email(from_email)} to={masked_recipient}",
+            f"[EMAIL OTP HTTPS SEND] provider={provider} from={mask_email(from_email)} to={masked_recipient} "
+            f"key_len={smtp_cfg.get('resend_key_len', 0)} key_format_ok={smtp_cfg.get('resend_key_format_ok', False)}",
         )
 
         try:
@@ -916,22 +909,82 @@ class SupabaseAuthService:
             safe_detail = _redact_secrets(raw_err, secrets_to_redact)
             _log_render_smtp(
                 "error",
-                f"[EMAIL OTP HTTPS ERROR] provider={provider} status={resp.status_code} to={masked_recipient} message={safe_detail}",
+                f"[EMAIL OTP HTTPS ERROR] provider={provider} status={resp.status_code} to={masked_recipient} "
+                f"key_len={smtp_cfg.get('resend_key_len', 0)} key_format_ok={smtp_cfg.get('resend_key_format_ok', False)} "
+                f"message={safe_detail}",
             )
             log_auth_audit("inline_email_otp_send", "https_email_rejected", "email", to_email, None, ip_address, f"{provider}:{resp.status_code}")
             if provider == "resend":
-                if resp.status_code == 401:
-                    user_msg = "Resend API authentication failed. Please check RESEND_API_KEY in server environment variables."
+                low_detail = safe_detail.lower()
+                provider_state = "unavailable"
+                if resp.status_code in (400, 422):
+                    user_msg = f"Invalid email OTP request parameters: {safe_detail}"
+                    err_code = "email_invalid_input"
+                    mapped_status = 400
+                    provider_state = ""
+                elif resp.status_code == 401:
+                    user_msg = (
+                        "Resend API authentication failed (invalid or revoked API key). "
+                        "Create a fresh API key in Resend Dashboard and update RESEND_API_KEY in server environment variables."
+                    )
+                    err_code = "email_provider_auth_failed"
+                    mapped_status = 401
+                elif resp.status_code == 403 and ("testing emails" in low_detail or "own email address" in low_detail):
+                    user_msg = (
+                        "Resend testing restriction: this server is using onboarding@resend.dev, which can only deliver to your own Resend account email. "
+                        "Verify a custom domain at resend.com/domains and set RESEND_FROM_EMAIL to email other recipients."
+                    )
+                    err_code = "resend_testing_restricted"
+                    mapped_status = 403
+                    provider_state = "testing_restricted"
+                elif resp.status_code == 403 and ("verify a domain" in low_detail or "not verified" in low_detail):
+                    user_msg = (
+                        "Resend domain verification required: your RESEND_FROM_EMAIL domain is not verified at resend.com/domains. "
+                        "Complete DNS verification and update RESEND_FROM_EMAIL in Render Environment Variables."
+                    )
+                    err_code = "resend_domain_not_verified"
+                    mapped_status = 403
+                    provider_state = "domain_not_verified"
+                elif resp.status_code == 403:
+                    user_msg = f"Resend permission restriction: {safe_detail}"
+                    err_code = "resend_forbidden"
+                    mapped_status = 403
+                    provider_state = "domain_not_verified"
                 elif resp.status_code == 429:
                     user_msg = "Email delivery rate limit reached on Resend. Please wait a moment and try again."
+                    err_code = "email_provider_rate_limited"
+                    mapped_status = 429
+                    provider_state = "testing_restricted"
                 else:
-                    user_msg = f"Resend email delivery failed: {safe_detail}"
+                    user_msg = f"Resend email service error (HTTP {resp.status_code}): {safe_detail}"
+                    err_code = "email_upstream_error"
+                    mapped_status = 502
             else:
                 user_msg = f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}"
+                err_code = "email_provider_rejected"
+                provider_state = "unavailable"
+                if resp.status_code in (400, 422):
+                    mapped_status = 400
+                elif resp.status_code == 401:
+                    mapped_status = 401
+                elif resp.status_code == 403:
+                    mapped_status = 403
+                elif resp.status_code == 429:
+                    mapped_status = 429
+                else:
+                    mapped_status = 502
+
+            extra_payload: Dict[str, Any] = {
+                "error_code": err_code,
+                "provider": provider,
+                "upstream_status": resp.status_code,
+            }
+            if provider_state:
+                extra_payload["provider_state"] = provider_state
             raise AuthServiceError(
                 user_msg,
-                status_code=429 if resp.status_code == 429 else 502,
-                extra={"error_code": "email_provider_rejected", "provider": provider},
+                status_code=mapped_status,
+                extra=extra_payload,
             )
 
         if provider == "gmail_webhook":
@@ -969,12 +1022,25 @@ class SupabaseAuthService:
             diag = get_safe_smtp_diagnostics()
             _log_render_smtp(
                 "error",
-                f"[EMAIL OTP CONFIG ERROR] Missing required env vars={smtp_cfg['missing']} "
+                f"[EMAIL OTP CONFIG ERROR] Missing/invalid env vars={smtp_cfg['missing']} "
                 f"provider={diag['email_provider']} resend_configured={diag['resend_configured']} "
+                f"key_len={diag['resend_key_len']} key_issue={diag['resend_key_issue']} "
                 f"email_from={diag['email_from_masked']} source={diag['source']}",
             )
+            if smtp_cfg.get("resend_api_key") and not smtp_cfg.get("resend_key_format_ok"):
+                issue = smtp_cfg.get("resend_key_issue", "")
+                if issue == "masked_or_truncated":
+                    cfg_msg = "RESEND_API_KEY appears truncated or masked. Generate a new full API key in Resend and update RESEND_API_KEY in server environment variables."
+                else:
+                    cfg_msg = "RESEND_API_KEY format is invalid (must be a full Resend key starting with 're_'). Update RESEND_API_KEY in server environment variables."
+            elif smtp_cfg.get("resend_api_key") and not smtp_cfg.get("resend_from_can_send"):
+                cfg_msg = smtp_cfg.get("resend_from_error") or (
+                    "RESEND_FROM_EMAIL must belong to a verified Resend domain."
+                )
+            else:
+                cfg_msg = "Email OTP service is currently unavailable. Configure RESEND_API_KEY and a verified-domain EMAIL_FROM in server environment variables."
             raise ProviderNotConfiguredError(
-                "Email OTP service is currently unavailable. Configure RESEND_API_KEY and EMAIL_FROM in server environment variables.",
+                cfg_msg,
                 missing_services=smtp_cfg["missing"],
             )
 
@@ -1252,10 +1318,16 @@ class SupabaseAuthService:
         )
         db.session.add(ch)
         db.session.commit()
-        _log_render_smtp(
-            "info",
-            f"[SMTP OTP SENT] mode={delivery_status} host={host} port={port} user={masked_user} to={masked_recipient} challenge={ch.challenge_uid}",
-        )
+        if delivery_status.startswith("https_"):
+            _log_render_smtp(
+                "info",
+                f"[EMAIL OTP SENT] mode={delivery_status} to={masked_recipient} challenge={ch.challenge_uid}",
+            )
+        else:
+            _log_render_smtp(
+                "info",
+                f"[SMTP OTP SENT] mode={delivery_status} host={host} port={port} user={masked_user} to={masked_recipient} challenge={ch.challenge_uid}",
+            )
         log_auth_audit("inline_email_otp_send", "sent", "email", email, None, ip_address, f"Challenge {ch.challenge_uid} ({delivery_status})")
         return ch
 
@@ -1274,6 +1346,17 @@ class SupabaseAuthService:
             .first()
         )
         if not ch:
+            used_ch = (
+                OtpChallenge.query.filter_by(channel="email", target=email, purpose=purpose)
+                .filter(OtpChallenge.status.in_(["Verified", "Consumed"]))
+                .order_by(OtpChallenge.created_at.desc())
+                .first()
+            )
+            if used_ch:
+                raise AuthServiceError(
+                    "This OTP has already been verified and cannot be reused. Request a new OTP if needed.",
+                    status_code=400,
+                )
             raise AuthServiceError("No active verification request found. Click Send OTP first.", status_code=400)
 
         now = utcnow()
@@ -1328,7 +1411,10 @@ class SupabaseAuthService:
 
         sid = str(current_app.config.get("TWILIO_ACCOUNT_SID", "")).strip()
         tok = str(current_app.config.get("TWILIO_AUTH_TOKEN", "")).strip()
-        from_num = str(current_app.config.get("TWILIO_FROM_NUMBER", "")).strip()
+        from_num = (
+            str(current_app.config.get("TWILIO_FROM_NUMBER", "")).strip()
+            or str(current_app.config.get("TWILIO_PHONE_NUMBER", "")).strip()
+        )
         msg_svc = str(current_app.config.get("TWILIO_MESSAGING_SERVICE_SID", "")).strip()
         verify_svc = str(current_app.config.get("TWILIO_VERIFY_SERVICE_SID", "")).strip()
 
@@ -1339,6 +1425,10 @@ class SupabaseAuthService:
         challenge_uid = uuid.uuid4().hex
 
         if verify_svc:
+            _log_render_smtp(
+                "info",
+                f"[SMS OTP SEND] provider=twilio_verify to={mask_phone(phone_e164)} verify_sid_prefix={verify_svc[:4]}...",
+            )
             try:
                 resp = requests.post(
                     f"https://verify.twilio.com/v2/Services/{verify_svc}/Verifications",
@@ -1346,23 +1436,101 @@ class SupabaseAuthService:
                     data={"To": phone_e164, "Channel": "sms"},
                     timeout=self.TIMEOUT_SECONDS,
                 )
-            except requests.RequestException:
-                log_auth_audit("inline_sms_otp_send", "provider_error", "sms", phone_e164, user_id, ip_address)
-                raise AuthServiceError("Could not reach Twilio Verify API. Check network and credentials.", status_code=502)
+            except requests.RequestException as exc:
+                exc_name = type(exc).__name__
+                safe_exc = _redact_secrets(str(exc), [tok])
+                _log_render_smtp(
+                    "error",
+                    f"[SMS OTP ERROR] provider=twilio_verify exception={exc_name} to={mask_phone(phone_e164)} message={safe_exc}",
+                )
+                log_auth_audit("inline_sms_otp_send", "provider_error", "sms", phone_e164, user_id, ip_address, exc_name)
+                raise AuthServiceError(
+                    "Could not reach Twilio Verify API. Check network connectivity and credentials.",
+                    status_code=502,
+                    extra={"error_code": "twilio_network_error", "provider": "twilio_verify"},
+                )
 
             if resp.status_code not in (200, 201):
-                err_msg = self._extract_error(resp, "Twilio Verify could not accept the SMS request.")
-                if "unverified" in err_msg.lower() or "21608" in err_msg:
+                raw_err = self._extract_error(resp, "Twilio Verify could not accept the SMS request.")
+                tw_code = ""
+                try:
+                    tw_code = str((resp.json() or {}).get("code") or "")
+                except Exception:
+                    tw_code = ""
+                safe_err = _redact_secrets(raw_err, [tok])
+                low_err = safe_err.lower()
+                err_code = "twilio_delivery_failed"
+                provider_state = "unavailable"
+                mapped_status = 502 if resp.status_code >= 500 else 400
+                if any(k in low_err for k in ("verified tester", "during trial", "unverified", "21608")) or tw_code == "21608":
                     err_msg = (
-                        f"Twilio Trial account restriction: {phone_e164} must be added under Twilio Console -> "
-                        "Phone Numbers -> Manage -> Verified Caller IDs before receiving SMS OTPs."
+                        f"Twilio Trial restriction: {phone_e164} must be added as a verified tester / Verified Caller ID "
+                        "in your Twilio Console before receiving SMS OTPs, or upgrade your Twilio account for unrestricted delivery."
                     )
-                log_auth_audit("inline_sms_otp_send", "failed", "sms", phone_e164, user_id, ip_address, err_msg)
-                raise AuthServiceError(err_msg, status_code=400 if resp.status_code < 500 else 502)
+                    err_code = "twilio_trial_unverified"
+                    provider_state = "trial_restricted"
+                    mapped_status = 403
+                elif resp.status_code == 401 or tw_code == "20003" or "authenticate" in low_err:
+                    err_msg = "Twilio authentication failed. Verify TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN in server environment variables."
+                    err_code = "twilio_auth_failed"
+                    provider_state = "unavailable"
+                    mapped_status = 401
+                elif resp.status_code == 429 or tw_code in ("20429", "60203") or "max send attempts" in low_err:
+                    err_msg = "Too many SMS OTP requests for this number. Please wait before requesting another code."
+                    err_code = "twilio_rate_limited"
+                    provider_state = "restricted"
+                    mapped_status = 429
+                elif any(k in low_err for k in ("balance", "insufficient", "funds", "not active", "suspended")) or tw_code in ("20005", "21606"):
+                    err_msg = "Twilio account has insufficient balance or requires upgrade/billing setup at console.twilio.com."
+                    err_code = "twilio_insufficient_balance"
+                    provider_state = "configuration_required"
+                    mapped_status = 402
+                elif tw_code in ("21408", "21612", "30007", "30034", "60205", "60605") or any(k in low_err for k in ("permission", "geo", "blocked", "dlt", "regulatory", "country")):
+                    err_msg = (
+                        "SMS delivery is blocked for this destination country or regulatory/DLT policy. "
+                        "Enable the country in Twilio Console -> Verify -> Settings -> Geo Permissions "
+                        "(and ensure Indian DLT compliance if sending to +91): " + safe_err
+                    )
+                    err_code = "twilio_geo_restricted"
+                    provider_state = "restricted"
+                    mapped_status = 403
+                elif any(k in low_err for k in ("invalid", "60200", "21211", "not a valid")) or tw_code in ("21211", "60200"):
+                    err_msg = "Invalid mobile number. Enter a valid 10-digit Indian mobile number (+91) or E.164 international number."
+                    err_code = "twilio_invalid_number"
+                    provider_state = ""
+                    mapped_status = 400
+                else:
+                    err_msg = safe_err
+                _log_render_smtp(
+                    "error",
+                    f"[SMS OTP ERROR] provider=twilio_verify status={resp.status_code} twilio_code={tw_code or 'none'} "
+                    f"code={err_code} to={mask_phone(phone_e164)} message={safe_err}",
+                )
+                log_auth_audit("inline_sms_otp_send", "failed", "sms", phone_e164, user_id, ip_address, f"{err_code}:{tw_code}")
+                extra_info: Dict[str, Any] = {
+                    "error_code": err_code,
+                    "provider": "twilio_verify",
+                    "upstream_status": resp.status_code,
+                }
+                if tw_code:
+                    extra_info["twilio_code"] = tw_code
+                if provider_state:
+                    extra_info["provider_state"] = provider_state
+                raise AuthServiceError(err_msg, status_code=mapped_status, extra=extra_info)
 
             res_json = resp.json() if resp.content else {}
             tw_status = str(res_json.get("status", "pending")).lower()
             ver_sid = str(res_json.get("sid") or verify_svc)
+            if tw_status in ("failed", "undelivered", "canceled"):
+                _log_render_smtp(
+                    "error",
+                    f"[SMS OTP ERROR] provider=twilio_verify status={tw_status} to={mask_phone(phone_e164)}",
+                )
+                raise AuthServiceError(
+                    f"Twilio Verify reported delivery status '{tw_status}'. Please check the mobile number and try again.",
+                    status_code=502,
+                    extra={"error_code": "twilio_delivery_failed", "provider": "twilio_verify", "delivery_status": tw_status},
+                )
 
             self._supersede_active_challenges("sms", phone_e164, purpose)
             ch = OtpChallenge(
@@ -1383,8 +1551,17 @@ class SupabaseAuthService:
             )
             db.session.add(ch)
             db.session.commit()
+            _log_render_smtp(
+                "info",
+                f"[SMS OTP SENT] provider=twilio_verify status={tw_status} to={mask_phone(phone_e164)} challenge={ch.challenge_uid}",
+            )
             log_auth_audit("inline_sms_otp_send", "accepted", "sms", phone_e164, user_id, ip_address, f"Twilio Verify {ch.challenge_uid}")
-            return ch, {"delivery_status": tw_status, "provider_accepted": True}
+            return ch, {
+                "delivery_status": tw_status,
+                "provider_accepted": True,
+                "delivery_confirmed": tw_status == "delivered",
+                "verification_sid": ver_sid,
+            }
 
         otp_code = f"{secrets.randbelow(900000) + 100000}"
         otp_digest = self._inline_otp_digest(challenge_uid, otp_code)
@@ -1399,6 +1576,10 @@ class SupabaseAuthService:
         else:
             form_data["From"] = from_num
 
+        _log_render_smtp(
+            "info",
+            f"[SMS OTP SEND] provider=twilio_direct to={mask_phone(phone_e164)} has_from={bool(from_num)} has_msg_svc={bool(msg_svc)}",
+        )
         try:
             resp = requests.post(
                 f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
@@ -1406,27 +1587,106 @@ class SupabaseAuthService:
                 data=form_data,
                 timeout=self.TIMEOUT_SECONDS,
             )
-        except requests.RequestException:
-            log_auth_audit("inline_sms_otp_send", "provider_error", "sms", phone_e164, user_id, ip_address)
-            raise AuthServiceError("Could not reach Twilio SMS API. Verify network and credentials.", status_code=502)
+        except requests.RequestException as exc:
+            exc_name = type(exc).__name__
+            safe_exc = _redact_secrets(str(exc), [tok, otp_code])
+            _log_render_smtp(
+                "error",
+                f"[SMS OTP ERROR] provider=twilio_direct exception={exc_name} to={mask_phone(phone_e164)} message={safe_exc}",
+            )
+            log_auth_audit("inline_sms_otp_send", "provider_error", "sms", phone_e164, user_id, ip_address, exc_name)
+            raise AuthServiceError(
+                "Could not reach Twilio SMS API. Verify network connectivity and credentials.",
+                status_code=502,
+                extra={"error_code": "twilio_network_error", "provider": "twilio_direct"},
+            )
 
         if resp.status_code not in (200, 201):
-            err_msg = self._extract_error(resp, "Twilio could not accept the SMS request.")
-            if "predefined sms templates" in err_msg.lower():
+            raw_err = self._extract_error(resp, "Twilio could not accept the SMS request.")
+            tw_code = ""
+            try:
+                tw_code = str((resp.json() or {}).get("code") or "")
+            except Exception:
+                tw_code = ""
+            safe_err = _redact_secrets(raw_err, [tok, otp_code])
+            low_err = safe_err.lower()
+            err_code = "twilio_delivery_failed"
+            provider_state = "unavailable"
+            mapped_status = 502 if resp.status_code >= 500 else 400
+            if "predefined sms templates" in low_err:
                 err_msg = (
-                    f"{err_msg} To send SMS OTPs on a Free Twilio Trial account without a paid plan, "
-                    "create a free Twilio Verify Service (VA...) in Twilio Console -> Verify -> Services and add TWILIO_VERIFY_SERVICE_SID=VA... in .env (plus verify recipient in Verified Caller IDs)."
+                    f"{safe_err} On a Twilio Trial account, configure TWILIO_VERIFY_SERVICE_SID (VA...) "
+                    "and add the recipient as a Verified Caller ID, or upgrade your Twilio account."
                 )
-            elif "unverified" in err_msg.lower():
+                err_code = "twilio_trial_template"
+                provider_state = "restricted"
+                mapped_status = 403
+            elif any(k in low_err for k in ("verified tester", "during trial", "unverified", "21608")) or tw_code == "21608":
                 err_msg = (
-                    f"Twilio Trial account restriction: {phone_e164} must be verified in Twilio Console -> "
-                    "Verified Caller IDs before receiving SMS OTPs."
+                    f"Twilio Trial restriction: {phone_e164} must be verified in Twilio Console -> "
+                    "Verified Caller IDs before receiving SMS OTPs, or upgrade your Twilio account for unrestricted production delivery."
                 )
-            log_auth_audit("inline_sms_otp_send", "failed", "sms", phone_e164, user_id, ip_address, err_msg)
-            raise AuthServiceError(err_msg, status_code=400 if resp.status_code < 500 else 502)
+                err_code = "twilio_trial_unverified"
+                provider_state = "trial_restricted"
+                mapped_status = 403
+            elif resp.status_code == 401 or tw_code == "20003" or "authenticate" in low_err:
+                err_msg = "Twilio authentication failed. Verify TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN."
+                err_code = "twilio_auth_failed"
+                provider_state = "unavailable"
+                mapped_status = 401
+            elif resp.status_code == 429 or tw_code == "20429":
+                err_msg = "Twilio SMS rate limit reached. Please wait a moment and try again."
+                err_code = "twilio_rate_limited"
+                provider_state = "restricted"
+                mapped_status = 429
+            elif any(k in low_err for k in ("balance", "insufficient", "funds", "suspended")) or tw_code == "20005":
+                err_msg = "Twilio account has insufficient balance or requires billing setup at console.twilio.com."
+                err_code = "twilio_insufficient_balance"
+                provider_state = "configuration_required"
+                mapped_status = 402
+            elif tw_code in ("21408", "21612", "30007", "30034") or any(k in low_err for k in ("permission", "geo", "dlt", "regulatory", "country")):
+                err_msg = f"SMS delivery restricted for this destination country or Indian DLT/regulatory policy (check Twilio Geo Permissions & sender setup): {safe_err}"
+                err_code = "twilio_geo_restricted"
+                provider_state = "restricted"
+                mapped_status = 403
+            elif any(k in low_err for k in ("21211", "invalid", "not a valid")) or tw_code == "21211":
+                err_msg = "Invalid mobile number. Enter a valid 10-digit Indian mobile number (+91) or E.164 international number."
+                err_code = "twilio_invalid_number"
+                provider_state = ""
+                mapped_status = 400
+            else:
+                err_msg = safe_err
+            _log_render_smtp(
+                "error",
+                f"[SMS OTP ERROR] provider=twilio_direct status={resp.status_code} twilio_code={tw_code or 'none'} "
+                f"code={err_code} to={mask_phone(phone_e164)} message={safe_err}",
+            )
+            log_auth_audit("inline_sms_otp_send", "failed", "sms", phone_e164, user_id, ip_address, f"{err_code}:{tw_code}")
+            extra_info = {
+                "error_code": err_code,
+                "provider": "twilio_direct",
+                "upstream_status": resp.status_code,
+            }
+            if tw_code:
+                extra_info["twilio_code"] = tw_code
+            if provider_state:
+                extra_info["provider_state"] = provider_state
+            raise AuthServiceError(err_msg, status_code=mapped_status, extra=extra_info)
 
         res_json = resp.json() if resp.content else {}
         tw_status = str(res_json.get("status", "queued")).lower()
+        msg_sid = str(res_json.get("sid") or "")
+        if tw_status in ("failed", "undelivered"):
+            err_detail = str(res_json.get("error_message") or f"Twilio message status: {tw_status}")
+            _log_render_smtp(
+                "error",
+                f"[SMS OTP ERROR] provider=twilio_direct status={tw_status} sid={msg_sid} to={mask_phone(phone_e164)} message={err_detail}",
+            )
+            raise AuthServiceError(
+                f"SMS delivery failed ({tw_status}): {err_detail}",
+                status_code=502,
+                extra={"error_code": "twilio_delivery_failed", "provider": "twilio_direct", "delivery_status": tw_status},
+            )
 
         self._supersede_active_challenges("sms", phone_e164, purpose)
         ch = OtpChallenge(
@@ -1447,8 +1707,66 @@ class SupabaseAuthService:
         )
         db.session.add(ch)
         db.session.commit()
+        _log_render_smtp(
+            "info",
+            f"[SMS OTP SENT] provider=twilio_direct status={tw_status} sid={msg_sid} to={mask_phone(phone_e164)} challenge={ch.challenge_uid}",
+        )
         log_auth_audit("inline_sms_otp_send", "accepted", "sms", phone_e164, user_id, ip_address, f"Twilio challenge {ch.challenge_uid}")
-        return ch, {"delivery_status": tw_status, "provider_accepted": True}
+        return ch, {
+            "delivery_status": tw_status,
+            "provider_accepted": tw_status in ("queued", "accepted", "sending", "sent", "delivered"),
+            "delivery_confirmed": tw_status == "delivered",
+            "message_sid": msg_sid,
+        }
+
+    def check_twilio_message_delivery(self, message_sid: str = "", verification_sid: str = "") -> Dict[str, Any]:
+        """Inspect actual Twilio message/verification delivery status (queued/sent/delivered/failed/undelivered)."""
+        sid = str(current_app.config.get("TWILIO_ACCOUNT_SID", "")).strip()
+        tok = str(current_app.config.get("TWILIO_AUTH_TOKEN", "")).strip()
+        verify_svc = str(current_app.config.get("TWILIO_VERIFY_SERVICE_SID", "")).strip()
+        if not sid or not tok:
+            return {"reachable": False, "delivery_status": "unknown", "sms_accepted": False, "delivery_confirmed": False}
+
+        try:
+            if message_sid and message_sid.startswith("SM"):
+                resp = requests.get(
+                    f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages/{message_sid}.json",
+                    auth=(sid, tok),
+                    timeout=6,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    st = str(data.get("status") or "unknown").lower()
+                    return {
+                        "reachable": True,
+                        "delivery_status": st,
+                        "sms_accepted": st in ("queued", "accepted", "sending", "sent", "delivered"),
+                        "delivery_confirmed": st == "delivered",
+                        "failed": st in ("failed", "undelivered"),
+                        "error_code": data.get("error_code"),
+                        "error_message": data.get("error_message") or "",
+                    }
+            elif verification_sid and verification_sid.startswith("VE") and verify_svc:
+                resp = requests.get(
+                    f"https://verify.twilio.com/v2/Services/{verify_svc}/Verifications/{verification_sid}",
+                    auth=(sid, tok),
+                    timeout=6,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    st = str(data.get("status") or "pending").lower()
+                    return {
+                        "reachable": True,
+                        "delivery_status": st,
+                        "sms_accepted": st in ("pending", "approved"),
+                        "delivery_confirmed": st == "approved",
+                        "failed": st in ("canceled", "failed", "expired"),
+                        "error_code": None,
+                        "error_message": "",
+                    }
+        except requests.RequestException as exc:
+            _log_render_smtp("warning", f"[SMS DELIVERY CHECK ERROR] exception={type(exc).__name__}")
+        return {"reachable": False, "delivery_status": "unknown", "sms_accepted": False, "delivery_confirmed": False}
 
     def verify_inline_twilio_sms_otp(
         self, phone_e164: str, otp_code: str, ip_address: str = "", purpose: str = "inline_sms"
@@ -1465,6 +1783,17 @@ class SupabaseAuthService:
             .first()
         )
         if not ch:
+            used_ch = (
+                OtpChallenge.query.filter_by(channel="sms", target=phone_e164, purpose=purpose)
+                .filter(OtpChallenge.status.in_(["Verified", "Consumed"]))
+                .order_by(OtpChallenge.created_at.desc())
+                .first()
+            )
+            if used_ch:
+                raise AuthServiceError(
+                    "Not verified: This SMS OTP has already been used. Request a new OTP if needed.",
+                    status_code=400,
+                )
             raise AuthServiceError("No active mobile OTP request found. Click Send OTP first.", status_code=400)
 
         now = utcnow()
@@ -1495,6 +1824,23 @@ class SupabaseAuthService:
                 raise AuthServiceError("Could not reach Twilio Verify API. Please retry.", status_code=502)
 
             res_json = resp.json() if resp.content else {}
+            tw_check_code = str(res_json.get("code") or "")
+            if resp.status_code == 404 or tw_check_code == "20404":
+                ch.status = "Expired"
+                db.session.commit()
+                log_auth_audit("inline_sms_otp_verify", "expired", "sms", phone_e164, None, ip_address, "twilio_20404")
+                raise AuthServiceError(
+                    "Not verified: OTP expired or already used. Click Resend for a new SMS code.",
+                    status_code=400,
+                )
+            if resp.status_code == 429 or tw_check_code == "60202":
+                ch.status = "Locked"
+                db.session.commit()
+                log_auth_audit("inline_sms_otp_verify", "locked", "sms", phone_e164, None, ip_address, "twilio_60202")
+                raise AuthServiceError(
+                    "Not verified: Maximum verification attempts exceeded. Please resend a new OTP.",
+                    status_code=429,
+                )
             if resp.status_code not in (200, 201) or str(res_json.get("status", "")).lower() != "approved":
                 ch.attempts_used += 1
                 if ch.attempts_used >= ch.max_attempts:

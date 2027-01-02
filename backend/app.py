@@ -124,12 +124,36 @@ def create_app(config_class=Config) -> Flask:
 
                 smtp_diag = get_safe_smtp_diagnostics()
                 startup_msg = (
-                    f"[EMAIL CONFIG STARTUP] ready={smtp_diag['ready']} provider={smtp_diag['email_provider']} "
-                    f"resend_configured={smtp_diag['resend_configured']} email_from={smtp_diag['email_from_masked']} "
+                    f"[EMAIL CONFIG STARTUP] provider={smtp_diag['email_provider']} "
+                    f"RESEND_API_KEY_PRESENT={smtp_diag['resend_api_key_present']} "
+                    f"RESEND_KEY_FORMAT_OK={smtp_diag['resend_key_format_ok']} "
+                    f"RESEND_FROM_EMAIL_PRESENT={smtp_diag['resend_from_email_present']} "
+                    f"RESEND_CONFIGURED={smtp_diag['resend_configured']} "
+                    f"RESEND_API_AUTH_VALID={smtp_diag['resend_api_auth_valid']} "
+                    f"RESEND_DOMAIN_VERIFIED={smtp_diag['resend_domain_verified']} "
+                    f"RESEND_DELIVERY_MODE={smtp_diag['resend_delivery_mode']} "
+                    f"RESEND_PRODUCTION_READY={smtp_diag['resend_production_ready']} "
+                    f"email_from={smtp_diag['email_from_masked']} "
                     f"missing={smtp_diag['missing']} source={smtp_diag['source']}"
                 )
                 app.logger.info(startup_msg)
                 print(startup_msg, flush=True)
+
+                tw_sid = str(app.config.get("TWILIO_ACCOUNT_SID", "")).strip()
+                tw_tok = str(app.config.get("TWILIO_AUTH_TOKEN", "")).strip()
+                tw_verify = str(app.config.get("TWILIO_VERIFY_SERVICE_SID", "")).strip()
+                tw_sender = str(app.config.get("TWILIO_FROM_NUMBER", "") or app.config.get("TWILIO_PHONE_NUMBER", "") or app.config.get("TWILIO_MESSAGING_SERVICE_SID", "")).strip()
+                sms_provider = "twilio_verify" if tw_verify else ("twilio_sms" if tw_sender else "none")
+                sms_configured = bool(tw_sid and tw_tok and tw_tok != tw_sid and (tw_verify or tw_sender))
+                sms_startup_msg = (
+                    f"[SMS CONFIG STARTUP] provider={sms_provider} SMS_CONFIGURED={sms_configured} "
+                    f"TWILIO_ACCOUNT_SID_PRESENT={bool(tw_sid)} "
+                    f"TWILIO_AUTH_TOKEN_PRESENT={bool(tw_tok and tw_tok != tw_sid)} "
+                    f"TWILIO_VERIFY_SERVICE_SET={bool(tw_verify)} "
+                    f"TWILIO_SENDER_REQUIRED={not bool(tw_verify)} TWILIO_SENDER_SET={bool(tw_sender)}"
+                )
+                app.logger.info(sms_startup_msg)
+                print(sms_startup_msg, flush=True)
         except Exception as exc:
             app.logger.warning("[SMTP CONFIG STARTUP] Diagnostic check failed: %s", type(exc).__name__)
 

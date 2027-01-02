@@ -143,7 +143,7 @@
           <label class="form-label" for="phone">Mobile Number</label>
           <div class="input-group">
             <span class="input-group-text country-prefix">+91</span>
-            <input type="tel" id="phone" class="form-control" placeholder="9876543210" maxlength="15" inputmode="tel" />
+            <input type="tel" id="phone" class="form-control" placeholder="9876543210" maxlength="18" inputmode="tel" />
             <button type="button" id="sendPhoneVerifyBtn" class="btn btn-ai-outline px-3" style="white-space:nowrap;">
               Send OTP
             </button>
@@ -222,6 +222,9 @@
     let inlineEmailVerifiedValue = "";
     let inlinePhoneVerifiedValue = "";
     let latestProviderState = null;
+    let runtimeChannelOverrides = { email: null, sms: null };
+    let emailRequestInFlight = false;
+    let phoneRequestInFlight = false;
 
     const selectEmailMethodBtn = document.getElementById("selectEmailMethodBtn");
     const selectMobileMethodBtn = document.getElementById("selectMobileMethodBtn");
@@ -302,6 +305,7 @@
     function normalizeMobileInput(rawVal) {
       const cleaned = (rawVal || "").replace(/[\s\-().]/g, "").trim();
       if (!cleaned) return "";
+      if (cleaned.startsWith("00")) return `+${cleaned.slice(2)}`;
       if (cleaned.startsWith("+")) return cleaned;
       if (cleaned.startsWith("91") && cleaned.length === 12) return `+${cleaned}`;
       return `+91${cleaned.replace(/^0+/, "")}`;
@@ -399,6 +403,7 @@
     });
 
     async function dispatchInlineEmailOtp() {
+      if (emailRequestInFlight) return;
       const email = emailInputEl.value.trim().toLowerCase();
       inlineOtpError.classList.add("d-none");
       regError.classList.add("d-none");
@@ -408,15 +413,18 @@
         regError.classList.remove("d-none");
         return;
       }
+      emailRequestInFlight = true;
       sendEmailVerifyBtn.disabled = true;
+      resendInlineOtpBtn.disabled = true;
       sendEmailVerifyBtn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
       try {
         const res = await apiFetch("/api/auth/otp/email/send-inline", {
           method: "POST",
           body: JSON.stringify({ email }),
         });
+        runtimeChannelOverrides.email = null;
         if (latestProviderState) {
-          renderProviderStatus(latestProviderState, "");
+          renderProviderStatus(latestProviderState);
         }
         regSuccess.textContent = res.message || "Verification OTP sent to your email.";
         regSuccess.classList.remove("d-none");
@@ -433,12 +441,16 @@
       } catch (err) {
         const errMsg = (err && err.message) ? err.message : "Failed to send verification email OTP. Please try again.";
         const status = err && Number(err.status || 0);
-        if (status >= 500 || status === 503 || status === 502 || status === 504) {
-          renderProviderStatus(latestProviderState || {}, errMsg);
+        const errData = (err && err.data) || {};
+        const nextEmailState = errData.provider_state || (status >= 500 || status === 503 ? "unavailable" : "");
+        if (nextEmailState) {
+          runtimeChannelOverrides.email = { state: nextEmailState, suppressBannerError: true };
+          renderProviderStatus(latestProviderState || {});
         }
         sendEmailVerifyBtn.disabled = false;
         sendEmailVerifyBtn.textContent = "Send OTP";
         if (!inlineOtpBox.classList.contains("d-none")) {
+          resendInlineOtpBtn.disabled = false;
           inlineOtpError.textContent = errMsg;
           inlineOtpError.classList.remove("d-none");
         } else {
@@ -446,6 +458,8 @@
           regError.classList.remove("d-none");
         }
         showToast(errMsg, "error");
+      } finally {
+        emailRequestInFlight = false;
       }
     }
 
@@ -494,40 +508,64 @@
     });
 
     async function dispatchInlinePhoneOtp() {
+      if (phoneRequestInFlight) return;
       const rawPhone = phoneInputEl.value.trim();
       inlinePhoneOtpError.classList.add("d-none");
       regError.classList.add("d-none");
+      regSuccess.classList.add("d-none");
       const phone = normalizeMobileInput(rawPhone);
       if (!rawPhone || !/^\+[1-9]\d{6,14}$/.test(phone)) {
         regError.textContent = "Enter a valid 10-digit Indian mobile number (+91) or international number.";
         regError.classList.remove("d-none");
         return;
       }
+      phoneRequestInFlight = true;
       sendPhoneVerifyBtn.disabled = true;
+      resendInlinePhoneOtpBtn.disabled = true;
       sendPhoneVerifyBtn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
       try {
         const res = await apiFetch("/api/auth/otp/sms/send-inline", {
           method: "POST",
           body: JSON.stringify({ phone }),
         });
+        runtimeChannelOverrides.sms = null;
+        refreshProviderStatus();
+        regSuccess.textContent = res.message || "SMS OTP sent to your mobile number.";
+        regSuccess.classList.remove("d-none");
         inlinePhoneOtpBox.classList.remove("d-none");
-        inlinePhoneOtpHint.textContent = res.message;
+        const dInfo = res.delivery_info || {};
+        const dStat = dInfo.delivery_status ? ` (Twilio status: ${dInfo.delivery_status})` : "";
+        inlinePhoneOtpHint.textContent = `${res.message}${dStat}`;
         sendPhoneVerifyBtn.textContent = "OTP Sent";
-        document.getElementById("inlinePhoneOtpInput").focus();
+        const phoneOtpEl = document.getElementById("inlinePhoneOtpInput");
+        phoneOtpEl.value = "";
+        phoneOtpEl.focus();
         const ch = res.challenge || {};
         startCooldown(resendInlinePhoneOtpBtn, ch.resend_in_seconds || 60, (id) => { phoneCooldownTimer = id; }, phoneCooldownTimer);
         startExpiryCountdown(phoneExpiryBadge, ch.expires_in_seconds || 300, (id) => { phoneExpiryTimer = id; }, phoneExpiryTimer);
-        showToast(res.message, "info");
+        showToast(res.message, "success");
       } catch (err) {
+        const errMsg = (err && err.message) ? err.message : "Failed to send SMS OTP. Please try again.";
+        const status = err && Number(err.status || 0);
+        const errData = (err && err.data) || {};
+        const nextSmsState = errData.provider_state || (status >= 500 || status === 503 ? "unavailable" : "");
+        if (nextSmsState) {
+          runtimeChannelOverrides.sms = { state: nextSmsState, suppressBannerError: true };
+          renderProviderStatus(latestProviderState || {});
+        }
         sendPhoneVerifyBtn.disabled = false;
         sendPhoneVerifyBtn.textContent = "Send OTP";
         if (!inlinePhoneOtpBox.classList.contains("d-none")) {
-          inlinePhoneOtpError.textContent = err.message;
+          resendInlinePhoneOtpBtn.disabled = false;
+          inlinePhoneOtpError.textContent = errMsg;
           inlinePhoneOtpError.classList.remove("d-none");
         } else {
-          regError.textContent = err.message;
+          regError.textContent = errMsg;
           regError.classList.remove("d-none");
         }
+        showToast(errMsg, "error");
+      } finally {
+        phoneRequestInFlight = false;
       }
     }
 
@@ -575,27 +613,51 @@
       }
     });
 
-    function renderProviderStatus(st, runtimeEmailError = "") {
+    function formatChannelBadge(channel, state) {
+      if (channel === "email") {
+        if (state === "available_for_production" || state === "available") return `<span class="badge-cyan">Email Available</span>`;
+        if (state === "configured") return `<span class="badge-cyan">Email Configured</span>`;
+        if (state === "testing_restricted" || state === "testing_only") return `<span class="status-pill status-Pending">Testing Restricted</span>`;
+        if (state === "domain_not_verified" || state === "restricted") return `<span class="status-pill status-Pending">Domain Not Verified</span>`;
+        return `<span class="status-pill status-Pending">Email Unavailable</span>`;
+      }
+      if (state === "available") return `<span class="badge-cyan">SMS Available</span>`;
+      if (state === "trial_restricted") return `<span class="status-pill status-Pending">SMS Trial (Verified Only)</span>`;
+      if (state === "restricted") return `<span class="status-pill status-Pending">SMS Restricted</span>`;
+      if (state === "configuration_required" || state === "insufficient_balance") return `<span class="status-pill status-Pending">SMS Configuration Required</span>`;
+      return `<span class="status-pill status-Pending">SMS Unavailable</span>`;
+    }
+
+    function renderProviderStatus(st) {
       const box = document.getElementById("providerStatusBox");
       if (!box) return;
       const ch = (st && st.channels) || {};
       const emailItem = ch.email_otp || { ready: Boolean(st && st.email_otp_ready), missing: [] };
       const smsItem = ch.sms_otp || { ready: Boolean(st && st.sms_otp_ready), missing: [] };
 
-      const emailAvailable = Boolean(emailItem.ready) && !runtimeEmailError;
-      const smsAvailable = Boolean(smsItem.ready);
+      const emailState = (runtimeChannelOverrides.email && runtimeChannelOverrides.email.state)
+        || emailItem.state
+        || (emailItem.ready ? "configured" : "unavailable");
+      const smsState = (runtimeChannelOverrides.sms && runtimeChannelOverrides.sms.state)
+        || smsItem.state
+        || (smsItem.ready ? "configured" : "unavailable");
 
-      const emailBadge = emailAvailable
-        ? `<span class="badge-cyan">Email Available</span>`
-        : `<span class="status-pill status-Pending">Email Unavailable</span>`;
-      const smsBadge = smsAvailable
-        ? `<span class="badge-cyan">SMS Available</span>`
-        : `<span class="status-pill status-Pending">SMS Unavailable</span>`;
+      const emailBadge = formatChannelBadge("email", emailState);
+      const smsBadge = formatChannelBadge("sms", smsState);
+
+      const emailProvName = st && st.email_provider === "smtp"
+        ? "Gmail SMTP"
+        : (st && st.email_provider === "brevo"
+            ? "Brevo API"
+            : (st && st.email_provider === "gmail_webhook" ? "Gmail HTTPS Relay" : "Resend API"));
+      const smsProvName = smsItem.provider === "twilio_verify" ? "Twilio Verify" : "Twilio";
+      const smsTrialNotice = smsItem.notice
+        ? `<div class="text-muted-custom small mt-1">${escapeHtml(smsItem.notice)}</div>`
+        : "";
 
       box.classList.remove("d-none");
-      if (emailAvailable && smsAvailable) {
+      if ((emailState === "available_for_production" || emailState === "available") && smsState === "available") {
         box.style.borderColor = "rgba(34,197,94,0.45)";
-        const emailVia = (st && st.email_provider === "resend") ? "Resend API" : "Email OTP";
         box.innerHTML = `
           <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
             <strong>Verification Service Status</strong>
@@ -604,17 +666,29 @@
               ${smsBadge}
             </div>
           </div>
-          <div class="text-muted-custom">${escapeHtml(emailVia)} email verification and Twilio SMS verification are available.</div>
+          <div class="text-muted-custom">${escapeHtml(emailProvName)} email verification and ${escapeHtml(smsProvName)} SMS verification are available.</div>
+          ${smsTrialNotice}
         `;
         return;
       }
 
       box.style.borderColor = "rgba(245,158,11,0.5)";
       const fmtMissing = (arr) => (arr && arr.length) ? `<div class="text-muted-custom small">Missing: <code>${escapeHtml(arr.join(", "))}</code></div>` : "";
-      const emailDetail = runtimeEmailError
-        ? `<div class="text-danger small">${escapeHtml(runtimeEmailError)}</div>`
-        : (!emailAvailable ? fmtMissing(emailItem.missing) : "");
-      const smsDetail = !smsAvailable ? fmtMissing(smsItem.missing) : "";
+      const suppressEmailDetail = Boolean(runtimeChannelOverrides.email && runtimeChannelOverrides.email.suppressBannerError);
+      const suppressSmsDetail = Boolean(runtimeChannelOverrides.sms && runtimeChannelOverrides.sms.suppressBannerError);
+
+      const emailNote = suppressEmailDetail
+        ? ""
+        : (emailItem.error
+            ? `<div class="text-muted-custom small">${escapeHtml(emailItem.error)}</div>`
+            : (emailState === "unavailable" ? fmtMissing(emailItem.missing) : ""));
+      const smsNote = suppressSmsDetail
+        ? ""
+        : (smsItem.error
+            ? `<div class="text-muted-custom small">${escapeHtml(smsItem.error)}</div>`
+            : (smsItem.notice
+                ? `<div class="text-muted-custom small">${escapeHtml(smsItem.notice)}</div>`
+                : (smsState === "unavailable" ? fmtMissing(smsItem.missing) : "")));
 
       box.innerHTML = `
         <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
@@ -626,26 +700,28 @@
         </div>
         <div class="d-flex flex-column gap-1">
           <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
-            <span>Email OTP (Resend API)</span>
+            <span>Email OTP (${escapeHtml(emailProvName)})</span>
             ${emailBadge}
           </div>
-          ${emailDetail}
+          ${emailNote}
           <div class="d-flex justify-content-between align-items-center flex-wrap gap-1">
-            <span>Mobile SMS OTP (Twilio)</span>
+            <span>Mobile SMS OTP (${escapeHtml(smsProvName)})</span>
             ${smsBadge}
           </div>
-          ${smsDetail}
+          ${smsNote}
         </div>
       `;
     }
 
-    (async () => {
+    async function refreshProviderStatus() {
       try {
         const st = await apiFetch("/api/auth/provider-status?live=1");
         latestProviderState = st;
         renderProviderStatus(st);
       } catch (_) {}
-    })();
+    }
+
+    refreshProviderStatus();
 
     document.getElementById("registerForm").addEventListener("submit", async (e) => {
       e.preventDefault();
