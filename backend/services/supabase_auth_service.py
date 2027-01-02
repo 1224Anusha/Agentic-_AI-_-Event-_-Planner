@@ -834,10 +834,12 @@ class SupabaseAuthService:
             smtp_cfg.get("gmail_webhook_secret", ""),
         ]
 
+        active_key_len = smtp_cfg.get("brevo_key_len", 0) if provider == "brevo" else smtp_cfg.get("resend_key_len", 0)
+        active_key_ok = smtp_cfg.get("brevo_key_format_ok", False) if provider == "brevo" else smtp_cfg.get("resend_key_format_ok", False)
         _log_render_smtp(
             "info",
             f"[EMAIL OTP HTTPS SEND] provider={provider} from={mask_email(from_email)} to={masked_recipient} "
-            f"key_len={smtp_cfg.get('resend_key_len', 0)} key_format_ok={smtp_cfg.get('resend_key_format_ok', False)}",
+            f"key_len={active_key_len} key_format_ok={active_key_ok}",
         )
 
         try:
@@ -959,6 +961,32 @@ class SupabaseAuthService:
                     user_msg = f"Resend email service error (HTTP {resp.status_code}): {safe_detail}"
                     err_code = "email_upstream_error"
                     mapped_status = 502
+            elif provider == "brevo":
+                provider_state = "unavailable"
+                if resp.status_code == 401:
+                    user_msg = (
+                        "Brevo API authentication failed (HTTP 401: Key not found). Copy the exact active API v3 key "
+                        "(starts with 'xkeysib-', not 'xsmtpsib-') from Brevo -> SMTP & API -> API Keys into Render Environment Variables."
+                    )
+                    err_code = "email_provider_auth_failed"
+                    mapped_status = 401
+                elif resp.status_code in (400, 422):
+                    user_msg = f"Brevo rejected the email request: {safe_detail}"
+                    err_code = "email_invalid_input"
+                    mapped_status = 400
+                    provider_state = ""
+                elif resp.status_code == 403:
+                    user_msg = f"Brevo account or sender permission restriction (verify sender email {mask_email(from_email)} in Brevo -> Senders & IP): {safe_detail}"
+                    err_code = "email_provider_forbidden"
+                    mapped_status = 403
+                elif resp.status_code == 429:
+                    user_msg = "Brevo email rate limit reached. Please wait a moment and try again."
+                    err_code = "email_provider_rate_limited"
+                    mapped_status = 429
+                else:
+                    user_msg = f"Email delivery via BREVO failed (HTTP {resp.status_code}): {safe_detail}"
+                    err_code = "email_provider_rejected"
+                    mapped_status = 502
             else:
                 user_msg = f"Email delivery via {provider.upper()} failed (HTTP {resp.status_code}): {safe_detail}"
                 err_code = "email_provider_rejected"
@@ -1027,7 +1055,13 @@ class SupabaseAuthService:
                 f"key_len={diag['resend_key_len']} key_issue={diag['resend_key_issue']} "
                 f"email_from={diag['email_from_masked']} source={diag['source']}",
             )
-            if smtp_cfg.get("resend_api_key") and not smtp_cfg.get("resend_key_format_ok"):
+            if smtp_cfg.get("brevo_api_key") and not smtp_cfg.get("brevo_key_format_ok"):
+                brevo_issue = smtp_cfg.get("brevo_key_issue", "")
+                if brevo_issue == "smtp_key_instead_of_api_key":
+                    cfg_msg = "BREVO_API_KEY starts with 'xsmtpsib-' (an SMTP key). Generate a Brevo REST API v3 key starting with 'xkeysib-' in Brevo -> SMTP & API -> API Keys."
+                else:
+                    cfg_msg = "BREVO_API_KEY is invalid or truncated (must start with 'xkeysib-'). Update BREVO_API_KEY in server environment variables."
+            elif smtp_cfg.get("resend_api_key") and not smtp_cfg.get("resend_key_format_ok"):
                 issue = smtp_cfg.get("resend_key_issue", "")
                 if issue == "masked_or_truncated":
                     cfg_msg = "RESEND_API_KEY appears truncated or masked. Generate a new full API key in Resend and update RESEND_API_KEY in server environment variables."

@@ -3331,6 +3331,9 @@ def test_gmail_smtp_render_env_sanitization_starttls_and_safe_error_logging(app,
         SMTP_PASSWORD="abcd efgh ijkl mnop",
         SMTP_FROM_EMAIL="noreply@agenticeventplanner.local",
         SMTP_USE_TLS=True,
+        BREVO_API_KEY="",
+        RESEND_API_KEY="",
+        GMAIL_WEBHOOK_URL="",
     )
 
     smtp_calls = []
@@ -3893,6 +3896,39 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert st_brevo["email_provider"] == "brevo"
     assert st_brevo["channels"]["email_otp"]["state"] == "available_for_production"
     assert st_brevo["channels"]["email_otp"]["production_ready"] is True
+
+    # Brevo SMTP key (xsmtpsib-) is rejected immediately; live 401 -> Unavailable; live 403 transactional-only -> Available
+    from backend.services.config_service import _BREVO_PROBE_CACHE
+    _BREVO_PROBE_CACHE.clear()
+    app.config.update(BREVO_API_KEY="xsmtpsib-wrong-smtp-key-123456789012345")
+    st_brevo_smtp_key = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_brevo_smtp_key["email_otp_ready"] is False
+    assert st_brevo_smtp_key["channels"]["email_otp"]["state"] == "unavailable"
+    assert "xsmtpsib-" in st_brevo_smtp_key["channels"]["email_otp"]["error"]
+
+    brevo_probe_status = {"code": 401, "body": {"message": "Key not found"}}
+    orig_probe_get = fake_probe_get
+
+    def fake_probe_get_with_brevo(url, headers=None, auth=None, timeout=4):
+        if "api.brevo.com/v3/account" in url:
+            return FakeProbeResp(brevo_probe_status["code"], brevo_probe_status["body"])
+        return orig_probe_get(url, headers=headers, auth=auth, timeout=timeout)
+
+    monkeypatch.setattr("backend.services.config_service.requests.get", fake_probe_get_with_brevo)
+    _BREVO_PROBE_CACHE.clear()
+    app.config.update(BREVO_API_KEY="BREVO_API_KEY=xkeysib-live-brevo-key-123456789012345")
+    st_brevo_401 = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_brevo_401["email_otp_ready"] is False
+    assert st_brevo_401["channels"]["email_otp"]["state"] == "unavailable"
+    assert "401" in st_brevo_401["channels"]["email_otp"]["error"]
+
+    _BREVO_PROBE_CACHE.clear()
+    brevo_probe_status["code"] = 403
+    brevo_probe_status["body"] = {"message": 'api key is not authorized for resource "account"', "code": "permission_denied"}
+    st_brevo_403_ok = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_brevo_403_ok["email_otp_ready"] is True
+    assert st_brevo_403_ok["channels"]["email_otp"]["state"] == "available_for_production"
+    assert st_brevo_403_ok["channels"]["email_otp"]["label"] == "Email Available"
 
     reg_html = app.test_client().get("/register").get_data(as_text=True)
     assert "Email Available" in reg_html

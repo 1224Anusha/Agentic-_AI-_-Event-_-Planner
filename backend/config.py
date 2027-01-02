@@ -99,6 +99,15 @@ class Config:
     RESEND_FROM_EMAIL = _clean_env_str("RESEND_FROM_EMAIL", "") or _clean_env_str("EMAIL_FROM", "")
     EMAIL_FROM = RESEND_FROM_EMAIL
     BREVO_API_KEY = _clean_env_str("BREVO_API_KEY", "")
+    if BREVO_API_KEY.upper().startswith("BREVO_API_KEY="):
+        BREVO_API_KEY = BREVO_API_KEY.split("=", 1)[1].strip()
+    if BREVO_API_KEY.lower().startswith("api-key:"):
+        BREVO_API_KEY = BREVO_API_KEY.split(":", 1)[1].strip()
+    if BREVO_API_KEY.lower().startswith("bearer "):
+        BREVO_API_KEY = BREVO_API_KEY[7:].strip()
+    BREVO_API_KEY = ""
+    BREVO_FROM_EMAIL = "".join(BREVO_API_KEY.split())
+    BREVO_FROM_EMAIL = _clean_env_str("BREVO_FROM_EMAIL", "")
     GMAIL_WEBHOOK_URL = _clean_env_str("GMAIL_WEBHOOK_URL", "")
     GMAIL_WEBHOOK_SECRET = _clean_env_str("GMAIL_WEBHOOK_SECRET", "")
 
@@ -159,6 +168,7 @@ class TestConfig(Config):
     SMTP_PASSWORD = ""
     SMTP_FROM_EMAIL = ""
     BREVO_API_KEY = ""
+    BREVO_FROM_EMAIL = ""
     RESEND_API_KEY = ""
     EMAIL_FROM = ""
     RESEND_FROM_EMAIL = ""

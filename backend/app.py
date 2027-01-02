@@ -126,6 +126,8 @@ def create_app(config_class=Config) -> Flask:
                 startup_msg = (
                     f"[EMAIL CONFIG STARTUP] provider={smtp_diag['email_provider']} "
                     f"EMAIL_READY={smtp_diag['ready']} "
+                    f"BREVO_KEY_SET={smtp_diag['brevo_key_set']} BREVO_KEY_LEN={smtp_diag['brevo_key_len']} "
+                    f"BREVO_KEY_FORMAT_OK={smtp_diag['brevo_key_format_ok']} "
                     f"SMTP_HOST={smtp_diag['host']} SMTP_PORT={smtp_diag['port']} "
                     f"SMTP_USE_TLS={smtp_diag['use_tls']} "
                     f"SMTP_USERNAME={smtp_diag['username_masked']} "

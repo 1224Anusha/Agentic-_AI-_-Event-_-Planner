@@ -15,6 +15,7 @@ from backend.config import BASE_DIR
 from backend.utils.helpers import mask_email
 
 _RESEND_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_BREVO_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _TWILIO_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _SMTP_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _RESEND_PROBE_TTL_SECONDS = 30.0
@@ -63,6 +64,7 @@ SMTP_ENV_KEYS = (
     "EMAIL_FROM",
     "RESEND_FROM_EMAIL",
     "BREVO_API_KEY",
+    "BREVO_FROM_EMAIL",
     "GMAIL_WEBHOOK_URL",
     "GMAIL_WEBHOOK_SECRET",
     "SMTP_HOST",
@@ -111,6 +113,95 @@ def sanitize_resend_api_key(value: Any) -> str:
     if cleaned.lower().startswith("bearer "):
         cleaned = sanitize_env_value(cleaned[7:])
     return "".join(cleaned.split())
+
+
+def sanitize_brevo_api_key(value: Any) -> str:
+    """Normalize BREVO_API_KEY by stripping quotes, accidental 'BREVO_API_KEY=' / 'api-key:' / 'Bearer ' prefixes, and whitespace."""
+    cleaned = sanitize_env_value(value)
+    if cleaned.upper().startswith("BREVO_API_KEY="):
+        cleaned = sanitize_env_value(cleaned.split("=", 1)[1])
+    if cleaned.lower().startswith("api-key:"):
+        cleaned = sanitize_env_value(cleaned.split(":", 1)[1])
+    if cleaned.lower().startswith("bearer "):
+        cleaned = sanitize_env_value(cleaned[7:])
+    return "".join(cleaned.split())
+
+
+def validate_brevo_api_key_format(key: str) -> Tuple[bool, str]:
+    """Validate BREVO_API_KEY format without exposing the key."""
+    if not key or _is_placeholder_secret(key):
+        return False, "missing_or_placeholder"
+    if any(ch in key for ch in ("...", "…", "•", "*")):
+        return False, "masked_or_truncated"
+    if key.startswith("xsmtpsib-"):
+        return False, "smtp_key_instead_of_api_key"
+    if not key.startswith("xkeysib-"):
+        return False, "missing_xkeysib_prefix"
+    if len(key) < 30:
+        return False, "too_short"
+    return True, ""
+
+
+def probe_brevo_api_key(api_key: str) -> Dict[str, Any]:
+    """Verify BREVO_API_KEY against Brevo REST API v3 without sending any email (cached briefly by SHA-256 hash)."""
+    fmt_ok, issue = validate_brevo_api_key_format(api_key)
+    if not fmt_ok:
+        msg_map = {
+            "smtp_key_instead_of_api_key": (
+                "BREVO_API_KEY starts with 'xsmtpsib-' (a Brevo SMTP key). Generate a REST API v3 key "
+                "(starts with 'xkeysib-') in Brevo -> SMTP & API -> API Keys and update BREVO_API_KEY."
+            ),
+            "masked_or_truncated": (
+                "BREVO_API_KEY appears truncated or masked. Generate a new full API v3 key (starts with 'xkeysib-') "
+                "in Brevo -> SMTP & API -> API Keys."
+            ),
+            "missing_xkeysib_prefix": (
+                "BREVO_API_KEY format is invalid (Brevo REST API v3 keys must start with 'xkeysib-')."
+            ),
+            "too_short": "BREVO_API_KEY appears incomplete. Paste the full Brevo API v3 key into server environment variables.",
+        }
+        return {
+            "reachable": False,
+            "valid": False,
+            "issue": issue,
+            "error": msg_map.get(issue, "BREVO_API_KEY is missing or invalid."),
+        }
+
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    cached = _BREVO_PROBE_CACHE.get(key_hash)
+    if cached and (now - cached[0]) < _RESEND_PROBE_TTL_SECONDS:
+        return cached[1]
+
+    try:
+        resp = requests.get(
+            "https://api.brevo.com/v3/account",
+            headers={"api-key": api_key, "accept": "application/json"},
+            timeout=4,
+        )
+        body_text = (resp.text or "").lower()
+        if resp.status_code == 200:
+            result = {"reachable": True, "valid": True, "scope": "full_access", "error": ""}
+        elif resp.status_code == 403 and ("permission_denied" in body_text or "not authorized for resource" in body_text):
+            # Brevo authenticated the key; transactional-only API keys simply do not have /v3/account read scope
+            result = {"reachable": True, "valid": True, "scope": "transactional_only", "error": ""}
+        elif resp.status_code == 401:
+            result = {
+                "reachable": True,
+                "valid": False,
+                "scope": "invalid",
+                "error": (
+                    "Brevo API authentication failed (HTTP 401: Key not found). Copy the exact active API v3 key "
+                    "(starts with 'xkeysib-') from Brevo -> SMTP & API -> API Keys into Render Environment Variables."
+                ),
+            }
+        else:
+            result = {"reachable": True, "valid": None, "scope": "unknown", "error": ""}
+    except requests.RequestException:
+        return {"reachable": False, "valid": None, "scope": "unreachable", "error": ""}
+
+    _BREVO_PROBE_CACHE[key_hash] = (now, result)
+    return result
 
 
 def validate_resend_api_key_format(key: str) -> Tuple[bool, str]:
@@ -672,6 +763,8 @@ def sync_env_to_config() -> None:
             current_app.config[k] = sanitize_smtp_password(cleaned, resolved_host)
         elif k == "RESEND_API_KEY":
             current_app.config[k] = sanitize_resend_api_key(cleaned)
+        elif k == "BREVO_API_KEY":
+            current_app.config[k] = sanitize_brevo_api_key(cleaned)
         else:
             current_app.config[k] = cleaned
 
@@ -710,12 +803,14 @@ def get_smtp_config() -> Dict[str, Any]:
     else:
         use_tls = bool(raw_tls)
 
-    brevo_api_key = sanitize_env_value(current_app.config.get("BREVO_API_KEY", ""))
+    brevo_api_key = sanitize_brevo_api_key(current_app.config.get("BREVO_API_KEY", ""))
+    brevo_from_raw = sanitize_env_value(current_app.config.get("BREVO_FROM_EMAIL", ""))
     resend_api_key = sanitize_resend_api_key(current_app.config.get("RESEND_API_KEY", ""))
     if _is_placeholder_secret(resend_api_key):
         resend_api_key = ""
     if _is_placeholder_secret(brevo_api_key):
         brevo_api_key = ""
+    brevo_key_format_ok, brevo_key_issue = validate_brevo_api_key_format(brevo_api_key) if brevo_api_key else (False, "missing")
     resend_key_format_ok, resend_key_issue = validate_resend_api_key_format(resend_api_key) if resend_api_key else (False, "missing")
     email_from_raw = (
         sanitize_env_value(current_app.config.get("RESEND_FROM_EMAIL", ""))
@@ -750,7 +845,27 @@ def get_smtp_config() -> Dict[str, Any]:
 
     missing: List[str] = []
     smtp_format_error = ""
-    if https_provider == "resend":
+    if https_provider == "brevo":
+        brevo_sender_candidate = (
+            _extract_bare_email(brevo_from_raw)
+            if brevo_from_raw
+            else (
+                _extract_bare_email(from_email)
+                if from_email
+                else (
+                    _extract_bare_email(username)
+                    if username
+                    else (_extract_bare_email(email_from_raw) if (email_from_raw and "resend.dev" not in email_from_raw.lower()) else "")
+                )
+            )
+        )
+        brevo_sender_ok = bool(brevo_sender_candidate and _EMAIL_ADDR_RE.match(brevo_sender_candidate))
+        if not brevo_key_format_ok:
+            missing.append("BREVO_API_KEY")
+        if not brevo_sender_ok:
+            missing.append("SMTP_FROM_EMAIL")
+        ready = bool(brevo_key_format_ok and brevo_sender_ok)
+    elif https_provider == "resend":
         if not resend_key_format_ok:
             missing.append("RESEND_API_KEY")
         if not resend_from_can_send:
@@ -777,8 +892,7 @@ def get_smtp_config() -> Dict[str, Any]:
             ready = bool(smtp_credentials_present and smtp_gmail_pw_len_ok)
 
     if https_provider == "brevo":
-        brevo_sender = _extract_bare_email(email_from_raw) if (email_from_raw and "resend.dev" not in email_from_raw.lower()) else (username or from_email)
-        resolved_from_email = brevo_sender
+        resolved_from_email = brevo_sender_candidate or from_email or username
     elif https_provider == "resend":
         resolved_from_email = resend_from_bare or from_email
     else:
@@ -801,6 +915,9 @@ def get_smtp_config() -> Dict[str, Any]:
         "resend_from_domain": resend_from_bare.split("@", 1)[1] if "@" in resend_from_bare else "",
         "use_tls": use_tls,
         "brevo_api_key": brevo_api_key,
+        "brevo_key_len": len(brevo_api_key),
+        "brevo_key_format_ok": brevo_key_format_ok,
+        "brevo_key_issue": brevo_key_issue,
         "resend_api_key": resend_api_key,
         "resend_key_len": len(resend_api_key),
         "resend_key_format_ok": resend_key_format_ok,
@@ -895,6 +1012,9 @@ def get_safe_smtp_diagnostics(probe_live: bool = False) -> Dict[str, Any]:
         "from_email_masked": mask_email(bare_from) if bare_from else "(unset)",
         "password_configured": bool(cfg["password"]),
         "password_length": len(cfg["password"]),
+        "brevo_key_set": bool(cfg.get("brevo_api_key")),
+        "brevo_key_len": cfg.get("brevo_key_len", 0),
+        "brevo_key_format_ok": cfg.get("brevo_key_format_ok", False),
         "use_tls": cfg["use_tls"],
         "https_provider": cfg["https_provider"] or "none",
         "ready": cfg["ready"],
@@ -963,9 +1083,32 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
     email_state = "available_for_production" if smtp_ready else "unavailable"
     email_production_ready = bool(smtp_ready and email_provider != "resend")
     resend_live_probe = None
+    brevo_live_probe = None
     smtp_live_probe = None
 
-    if email_provider == "smtp":
+    if email_provider == "brevo":
+        if not smtp_cfg.get("brevo_key_format_ok"):
+            smtp_ready = False
+            email_state = "unavailable"
+            email_production_ready = False
+            email_error = probe_brevo_api_key(smtp_cfg.get("brevo_api_key", "")).get("error", "BREVO_API_KEY format is invalid.")
+        elif not smtp_ready:
+            email_state = "unavailable"
+            email_production_ready = False
+            email_error = "Set SMTP_FROM_EMAIL (or BREVO_FROM_EMAIL) to your verified Brevo sender email address."
+        elif probe_live:
+            brevo_live_probe = probe_brevo_api_key(smtp_cfg.get("brevo_api_key", ""))
+            if brevo_live_probe.get("valid") is False:
+                smtp_ready = False
+                email_state = "unavailable"
+                email_production_ready = False
+                email_error = brevo_live_probe.get("error", "Brevo API authentication failed.")
+            elif brevo_live_probe.get("valid") is True:
+                smtp_ready = True
+                email_state = "available_for_production"
+                email_production_ready = True
+                email_error = ""
+    elif email_provider == "smtp":
         if smtp_cfg.get("smtp_format_error"):
             smtp_ready = False
             email_state = "unavailable"
@@ -1125,6 +1268,7 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
         "sms_otp_ready": sms_otp_ready,
         "supabase_live_settings": live_settings,
         "resend_live_probe": resend_live_probe,
+        "brevo_live_probe": brevo_live_probe,
         "smtp_live_probe": smtp_live_probe,
         "twilio_live_probe": twilio_live_probe,
         "channels": {
