@@ -3422,13 +3422,13 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
 
     client = app.test_client()
 
-    # 1. On Render without RESEND_API_KEY (even if legacy SMTP vars exist), email is Unavailable (never misleadingly Ready or SMTP-587 timeout)
+    # 1. On Render with Gmail SMTP configured, SMTP is supported directly; when SMTP is unconfigured, Email is Unavailable
     app.config.update(
         SMTP_HOST="smtp.gmail.com",
         SMTP_PORT=587,
-        SMTP_USERNAME="render.user@gmail.com",
+        SMTP_USERNAME="pallapuanusha21@gmail.com",
         SMTP_PASSWORD="abcd efgh ijkl mnop",
-        SMTP_FROM_EMAIL="render.user@gmail.com",
+        SMTP_FROM_EMAIL="pallapuanusha21@gmail.com",
         RESEND_API_KEY="",
         EMAIL_FROM="",
         RESEND_FROM_EMAIL="",
@@ -3440,18 +3440,25 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     )
     monkeypatch.setenv("RENDER", "true")
 
+    st_render_smtp = client.get("/api/auth/provider-status").get_json()
+    assert st_render_smtp["email_otp_ready"] is True
+    assert st_render_smtp["email_provider"] == "smtp"
+    assert st_render_smtp["channels"]["email_otp"]["label"] == "Email Available"
+
+    # Now clear SMTP credentials -> Email is Unavailable (503) and reports missing SMTP env vars
+    app.config.update(SMTP_HOST="", SMTP_USERNAME="", SMTP_PASSWORD="", SMTP_FROM_EMAIL="")
     st_no_resend = client.get("/api/auth/provider-status").get_json()
     assert st_no_resend["email_otp_ready"] is False
     assert st_no_resend["sms_otp_ready"] is True
     assert st_no_resend["channels"]["email_otp"]["label"] == "Email Unavailable"
-    assert "RESEND_API_KEY" in st_no_resend["channels"]["email_otp"]["missing"]
+    assert "SMTP_USERNAME" in st_no_resend["channels"]["email_otp"]["missing"]
     assert st_no_resend["channels"]["sms_otp"]["state"] == "configuration_required"
     assert st_no_resend["channels"]["sms_otp"]["label"] == "SMS Configuration Required"
 
     send_unavail = client.post("/api/auth/otp/email/send-inline", json={"email": "renderfree@gmail.com"})
     assert send_unavail.status_code == 503
-    assert "RESEND_API_KEY" in send_unavail.get_json()["error"]
-    assert "Outbound SMTP port 587 timed out" not in send_unavail.get_json()["error"]
+    assert "SMTP_HOST" in send_unavail.get_json()["error"]
+    assert "onboarding@resend.dev" not in send_unavail.get_json()["error"]
 
     # 2. Placeholder & truncated/masked RESEND_API_KEY values are rejected (never treated as active)
     app.config.update(
@@ -3462,23 +3469,27 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     assert st_placeholder["email_otp_ready"] is False
     assert st_placeholder["resend_configured"] is False
 
-    app.config.update(RESEND_API_KEY="re_masked...")
+    app.config.update(
+        RESEND_API_KEY="re_masked...",
+        RESEND_FROM_EMAIL="Agentic AI Event Planner <noreply@eventplanner.org>",
+        EMAIL_FROM="",
+    )
     st_masked = client.get("/api/auth/provider-status").get_json()
     assert st_masked["email_otp_ready"] is False
     assert "truncated or masked" in st_masked["channels"]["email_otp"]["error"].lower()
     assert client.post("/api/auth/otp/email/send-inline", json={"email": "masked@gmail.com"}).status_code == 503
 
-    # 2b. Resend onboarding@resend.dev is accurately reported as 'testing_restricted' (never 'available_for_production'), while @gmail.com is 'unavailable'
+    # 2b. Resend sandbox onboarding@resend.dev is permanently disabled ('unavailable'), as is @gmail.com for Resend
     app.config.update(
         RESEND_API_KEY="re_1234567890_abcdef1234567890",
         RESEND_FROM_EMAIL="Agentic AI Event Planner <onboarding@resend.dev>",
         EMAIL_FROM="",
     )
     st_sandbox = client.get("/api/auth/provider-status").get_json()
-    assert st_sandbox["channels"]["email_otp"]["state"] == "testing_restricted"
+    assert st_sandbox["email_otp_ready"] is False
+    assert st_sandbox["channels"]["email_otp"]["state"] == "unavailable"
     assert st_sandbox["channels"]["email_otp"]["production_ready"] is False
-    assert "Testing Restricted" in st_sandbox["channels"]["email_otp"]["label"]
-    assert "onboarding@resend.dev" in st_sandbox["channels"]["email_otp"]["error"]
+    assert st_sandbox["channels"]["email_otp"]["label"] == "Email Unavailable"
 
     # Missing sender address produces clear configuration error (503)
     app.config.update(RESEND_FROM_EMAIL="", EMAIL_FROM="")
@@ -3490,7 +3501,6 @@ def test_render_free_tier_resend_email_otp_dynamic_status_and_sms_workflow(app, 
     st_gmail_from = client.get("/api/auth/provider-status").get_json()
     assert st_gmail_from["email_otp_ready"] is False
     assert st_gmail_from["channels"]["email_otp"]["state"] == "unavailable"
-    assert "gmail.com" in st_gmail_from["channels"]["email_otp"]["error"].lower()
 
     # 2c. Live provider probe checks Resend API key + verified domain AND Twilio Trial (restricted) vs Full (available)
     from backend.services.config_service import _RESEND_PROBE_CACHE, _TWILIO_PROBE_CACHE
@@ -3959,7 +3969,7 @@ def test_resend_startup_diagnostics_matrix(app, monkeypatch):
         assert d_no_from["resend_configured"] is False
         assert d_no_from["resend_delivery_mode"] == "UNAVAILABLE"
 
-        # 4. Testing sender address (onboarding@resend.dev) -> RESEND_CONFIGURED=True, TESTING, NOT production-ready
+        # 4. Resend sandbox sender (onboarding@resend.dev) is disabled -> NOT configured, UNAVAILABLE
         _RESEND_PROBE_CACHE.clear()
         probe_mode["mode"] = "sending_ok"
         app.config.update(
@@ -3969,10 +3979,9 @@ def test_resend_startup_diagnostics_matrix(app, monkeypatch):
         d_test = get_safe_smtp_diagnostics(probe_live=True)
         assert d_test["resend_api_key_present"] is True
         assert d_test["resend_from_email_present"] is True
-        assert d_test["resend_configured"] is True
-        assert d_test["resend_api_auth_valid"] == "TRUE"
+        assert d_test["resend_configured"] is False
         assert d_test["resend_domain_verified"] == "FALSE"
-        assert d_test["resend_delivery_mode"] == "TESTING"
+        assert d_test["resend_delivery_mode"] == "UNAVAILABLE"
         assert d_test["resend_production_ready"] is False
         assert "onboarding@resend.dev" not in str(d_test)  # masked!
 
@@ -3996,6 +4005,129 @@ def test_resend_startup_diagnostics_matrix(app, monkeypatch):
         assert d_unver["resend_domain_verified"] == "FALSE"
         assert d_unver["resend_delivery_mode"] == "PRODUCTION_UNVERIFIED"
         assert d_unver["resend_production_ready"] is False
+
+
+def test_gmail_smtp_multi_recipient_otp_and_live_availability(app, monkeypatch):
+    """Verify Gmail SMTP sends 6-digit OTPs to any recipient email and only shows Email Available when live SMTP auth succeeds."""
+    import re
+    from datetime import timedelta
+    from backend.extensions import db
+    from backend.models.user import OtpChallenge
+    from backend.services.config_service import _SMTP_PROBE_CACHE, probe_smtp_connection
+
+    client = app.test_client()
+    app.config.update(
+        SMTP_HOST="smtp.gmail.com",
+        SMTP_PORT=587,
+        SMTP_USERNAME="pallapuanusha21@gmail.com",
+        SMTP_PASSWORD="abcd efgh ijkl mnop",
+        SMTP_FROM_EMAIL="pallapuanusha21@gmail.com",
+        SMTP_USE_TLS=True,
+        RESEND_API_KEY="",
+        RESEND_FROM_EMAIL="",
+        EMAIL_FROM="",
+        BREVO_API_KEY="",
+        GMAIL_WEBHOOK_URL="",
+    )
+
+    # 1. Live SMTP probe distinguishes Available vs Unavailable (15-char truncated password or auth failure)
+    _SMTP_PROBE_CACHE.clear()
+    bad_len_probe = probe_smtp_connection("smtp.gmail.com", 587, "pallapuanusha21@gmail.com", "short15charspwd", True)
+    assert bad_len_probe["valid"] is False
+    assert bad_len_probe["state"] == "unavailable"
+    assert "16-character" in bad_len_probe["error"]
+
+    probe_ok = {"valid": False, "state": "unavailable", "error": "Gmail SMTP authentication failed."}
+    monkeypatch.setattr("backend.services.config_service.probe_smtp_connection", lambda *a, **kw: dict(probe_ok))
+
+    st_fail = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_fail["email_otp_ready"] is False
+    assert st_fail["channels"]["email_otp"]["state"] == "unavailable"
+    assert st_fail["channels"]["email_otp"]["label"] == "Email Unavailable"
+
+    probe_ok.update({"valid": True, "state": "available_for_production", "error": ""})
+    st_ok = client.get("/api/auth/provider-status?live=1").get_json()
+    assert st_ok["email_otp_ready"] is True
+    assert st_ok["email_provider"] == "smtp"
+    assert st_ok["channels"]["email_otp"]["state"] == "available_for_production"
+    assert st_ok["channels"]["email_otp"]["label"] == "Email Available"
+
+    # 2. Send 6-digit OTPs from pallapuanusha21@gmail.com to multiple different external user email addresses
+    sent_messages = []
+
+    class CapturingSMTP:
+        def __init__(self, host, port, timeout=10):
+            self.host = host
+            self.port = port
+            self.started_tls = False
+            self.logged_in = None
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def ehlo(self):
+            return (250, b"OK")
+        def starttls(self, context=None):
+            self.started_tls = True
+            return (220, b"Ready")
+        def login(self, user, pw):
+            assert user == "pallapuanusha21@gmail.com"
+            assert pw == "abcdefghijklmnop"
+            self.logged_in = user
+            return (235, b"Accepted")
+        def send_message(self, msg):
+            sent_messages.append({
+                "from": msg["From"],
+                "to": msg["To"],
+                "subject": msg["Subject"],
+                "body": msg.get_body(preferencelist=("plain",)).get_content(),
+            })
+
+    monkeypatch.setattr("backend.services.supabase_auth_service.smtplib.SMTP", CapturingSMTP)
+
+    recipients = ["student.one@gmail.com", "organizer.two@outlook.com", "guest.three@yahoo.com"]
+    for idx, rcpt in enumerate(recipients):
+        r_send = client.post("/api/auth/otp/email/send-inline", json={"email": rcpt})
+        assert r_send.status_code == 200
+        assert sent_messages[-1]["to"] == rcpt
+        assert "pallapuanusha21@gmail.com" in sent_messages[-1]["from"]
+        otp_val = re.search(r"OTP\) is:\s*(\d{6})", sent_messages[-1]["body"]).group(1)
+
+        # Wrong OTP rejected, correct OTP verifies cleanly
+        assert client.post("/api/auth/otp/email/verify-inline", json={"email": rcpt, "otp": "000000"}).status_code == 400
+        assert client.post("/api/auth/otp/email/verify-inline", json={"email": rcpt, "otp": otp_val}).status_code == 200
+
+        # Registration completes for the first recipient
+        if idx == 0:
+            reg = client.post(
+                "/api/auth/register",
+                json={
+                    "verification_method": "email",
+                    "full_name": "Gmail Verified Student",
+                    "email": rcpt,
+                    "organization": "CSE Dept",
+                    "password": "StrongPassword123!",
+                    "confirm_password": "StrongPassword123!",
+                },
+            )
+            assert reg.status_code == 201
+            assert reg.get_json()["user"]["is_verified"] is True
+
+    # 3. Cooldown, resend, and 5-minute expiration check
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "expiry.test@gmail.com"}).status_code == 200
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "expiry.test@gmail.com"}).status_code == 429
+    with app.app_context():
+        ch = OtpChallenge.query.filter_by(channel="email", target="expiry.test@gmail.com").first()
+        ch.resend_available_at = ch.created_at - timedelta(seconds=1)
+        db.session.commit()
+    assert client.post("/api/auth/otp/email/send-inline", json={"email": "expiry.test@gmail.com"}).status_code == 200
+    with app.app_context():
+        ch2 = OtpChallenge.query.filter_by(channel="email", target="expiry.test@gmail.com").order_by(OtpChallenge.created_at.desc()).first()
+        ch2.expires_at = ch2.created_at - timedelta(seconds=1)
+        db.session.commit()
+    exp_res = client.post("/api/auth/otp/email/verify-inline", json={"email": "expiry.test@gmail.com", "otp": "123456"})
+    assert exp_res.status_code == 400
+    assert "expired" in exp_res.get_json()["error"].lower()
 
 
 

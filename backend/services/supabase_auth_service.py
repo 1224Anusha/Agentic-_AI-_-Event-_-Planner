@@ -1033,12 +1033,17 @@ class SupabaseAuthService:
                     cfg_msg = "RESEND_API_KEY appears truncated or masked. Generate a new full API key in Resend and update RESEND_API_KEY in server environment variables."
                 else:
                     cfg_msg = "RESEND_API_KEY format is invalid (must be a full Resend key starting with 're_'). Update RESEND_API_KEY in server environment variables."
+            elif smtp_cfg.get("smtp_format_error"):
+                cfg_msg = smtp_cfg["smtp_format_error"]
             elif smtp_cfg.get("resend_api_key") and not smtp_cfg.get("resend_from_can_send"):
                 cfg_msg = smtp_cfg.get("resend_from_error") or (
-                    "RESEND_FROM_EMAIL must belong to a verified Resend domain."
+                    "Configure Gmail SMTP (SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL) to send Email OTPs."
                 )
             else:
-                cfg_msg = "Email OTP service is currently unavailable. Configure RESEND_API_KEY and a verified-domain EMAIL_FROM in server environment variables."
+                cfg_msg = (
+                    "Email OTP service is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, "
+                    "and SMTP_FROM_EMAIL (or GMAIL_WEBHOOK_URL / BREVO_API_KEY) in server environment variables."
+                )
             raise ProviderNotConfiguredError(
                 cfg_msg,
                 missing_services=smtp_cfg["missing"],
@@ -1265,9 +1270,9 @@ class SupabaseAuthService:
                 )
                 log_auth_audit("inline_email_otp_send", "email_timeout", "email", email, None, ip_address, exc_name)
                 raise AuthServiceError(
-                    "Email delivery service timed out. Configure RESEND_API_KEY and EMAIL_FROM for fast HTTPS email delivery, or try again shortly.",
+                    f"Connection to Gmail SMTP ({host}:{port}) timed out. If running on Render Free Tier, outbound SMTP ports 25/465/587 are blocked by Render — upgrade Render to a paid instance for direct Gmail SMTP, or configure GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS (port 443) delivery.",
                     status_code=504,
-                    extra={"error_code": "email_timeout"},
+                    extra={"error_code": "email_timeout", "provider_state": "unavailable"},
                 )
             except OSError as exc:
                 exc_name = type(exc).__name__
@@ -1280,9 +1285,9 @@ class SupabaseAuthService:
                 )
                 log_auth_audit("inline_email_otp_send", "email_network_error", "email", email, None, ip_address, f"{exc_name}:{err_no}")
                 raise AuthServiceError(
-                    "Email delivery service is temporarily unreachable. Configure RESEND_API_KEY and EMAIL_FROM for reliable HTTPS email delivery.",
+                    f"Gmail SMTP server ({host}:{port}) is unreachable. On Render Free Tier, outbound SMTP ports 25/465/587 are blocked — upgrade to a Render paid plan for direct Gmail SMTP or set GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS delivery.",
                     status_code=502,
-                    extra={"error_code": "email_network_error"},
+                    extra={"error_code": "email_network_error", "provider_state": "unavailable"},
                 )
             except Exception as exc:
                 exc_name = type(exc).__name__

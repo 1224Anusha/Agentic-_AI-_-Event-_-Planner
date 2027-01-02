@@ -55,11 +55,13 @@ class Config:
     """Base configuration loaded from environment variables with safe defaults."""
 
     SECRET_KEY = os.environ.get("SECRET_KEY", "dev-agentic-ai-event-planner-secret-key-2026")
-    INSTANCE_DIR = os.path.join("/tmp", "instance")
+    INSTANCE_DIR = os.path.join("/tmp", "instance") if (os.name != "nt" or os.environ.get("RENDER")) else os.path.join(BASE_DIR, "instance")
     os.makedirs(INSTANCE_DIR, exist_ok=True)
 
     _default_db = f"sqlite:///{os.path.join(INSTANCE_DIR, 'event_planner.db')}"
     SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", _default_db)
+    if SQLALCHEMY_DATABASE_URI.startswith("postgres://"):
+        SQLALCHEMY_DATABASE_URI = SQLALCHEMY_DATABASE_URI.replace("postgres://", "postgresql://", 1)
     if SQLALCHEMY_DATABASE_URI.startswith("sqlite:///") and not os.path.isabs(
         SQLALCHEMY_DATABASE_URI.replace("sqlite:///", "", 1)
     ):

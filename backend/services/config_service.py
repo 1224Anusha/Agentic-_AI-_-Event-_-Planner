@@ -3,6 +3,9 @@
 import hashlib
 import os
 import re
+import smtplib
+import socket
+import ssl
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from dotenv import dotenv_values
@@ -13,6 +16,7 @@ from backend.utils.helpers import mask_email
 
 _RESEND_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _TWILIO_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_SMTP_PROBE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _RESEND_PROBE_TTL_SECONDS = 30.0
 _EMAIL_ADDR_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DISALLOWED_RESEND_DOMAINS = frozenset({
@@ -36,13 +40,13 @@ CREDENTIAL_SPECS = [
     ("SUPABASE_URL", "Supabase project URL (https://<ref>.supabase.co)", "Supabase Auth", False),
     ("SUPABASE_ANON_KEY", "Supabase anon / publishable key", "Supabase Auth", False),
     ("SUPABASE_SERVICE_ROLE_KEY", "Supabase service-role / secret key", "Supabase Admin & Profile Sync", True),
-    ("RESEND_API_KEY", "Resend API key for HTTPS Email OTP (re_...)", "Email OTP / Resend API", True),
-    ("RESEND_FROM_EMAIL", "Verified sender email address for Resend (e.g. Agentic AI Event Planner <noreply@yourdomain.com>)", "Email OTP / Resend API", False),
-    ("SMTP_HOST", "Optional local SMTP host", "Email OTP / Local SMTP", False),
-    ("SMTP_PORT", "Optional local SMTP port (587)", "Email OTP / Local SMTP", False),
-    ("SMTP_USERNAME", "Optional local SMTP username", "Email OTP / Local SMTP", False),
-    ("SMTP_PASSWORD", "Optional local SMTP password", "Email OTP / Local SMTP", True),
-    ("SMTP_FROM_EMAIL", "Optional local SMTP From email address", "Email OTP / Local SMTP", False),
+    ("SMTP_HOST", "Gmail SMTP host (smtp.gmail.com)", "Email OTP / Gmail SMTP", False),
+    ("SMTP_PORT", "Gmail SMTP STARTTLS port (587)", "Email OTP / Gmail SMTP", False),
+    ("SMTP_USERNAME", "Gmail SMTP sender username (e.g. pallapuanusha21@gmail.com)", "Email OTP / Gmail SMTP", False),
+    ("SMTP_PASSWORD", "16-character Gmail App Password", "Email OTP / Gmail SMTP", True),
+    ("SMTP_FROM_EMAIL", "Gmail SMTP From email address", "Email OTP / Gmail SMTP", False),
+    ("RESEND_API_KEY", "Optional Resend API key (verified custom domain only)", "Email OTP / Optional HTTPS", True),
+    ("RESEND_FROM_EMAIL", "Optional Resend custom-domain sender", "Email OTP / Optional HTTPS", False),
     ("TWILIO_ACCOUNT_SID", "Twilio Account SID (AC...)", "SMS OTP / Twilio", False),
     ("TWILIO_AUTH_TOKEN", "Twilio Auth Token", "SMS OTP / Twilio", True),
     ("TWILIO_FROM_NUMBER", "Twilio Verify Service SID (VA...) or Twilio sender number (+...)", "SMS OTP / Twilio", False),
@@ -160,19 +164,18 @@ def validate_resend_from_email(raw_from: Any) -> Tuple[bool, str, str, str, str]
 
     domain = bare.split("@", 1)[1].lower()
     if domain == "resend.dev" or domain.endswith(".resend.dev"):
-        formatted = cleaned if ("<" in cleaned and ">" in cleaned) else f"Agentic AI Event Planner <{bare}>"
         return (
-            True,
-            "testing_restricted",
-            "Resend is in testing-restricted mode (onboarding@resend.dev): OTP emails can only reach your own Resend account email until you verify a custom domain at resend.com/domains and set RESEND_FROM_EMAIL.",
+            False,
+            "unavailable",
+            "Resend sandbox sender (resend.dev) is disabled because it cannot deliver OTPs to other users. Configure Gmail SMTP (SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL) or a verified custom domain.",
             bare,
-            formatted,
+            "",
         )
     if domain in _DISALLOWED_RESEND_DOMAINS or domain.endswith(".local") or "verified-email@" in bare:
         return (
             False,
             "unavailable",
-            f"Public/unverifiable domain '{domain}' cannot be used as a Resend sender. Set RESEND_FROM_EMAIL to an address on your verified custom domain (e.g. noreply@yourdomain.com), or use onboarding@resend.dev for authorized Resend testing.",
+            f"Public/unverifiable domain '{domain}' cannot be used as a Resend sender. Use Gmail SMTP (SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL) or a verified custom domain.",
             bare,
             "",
         )
@@ -414,6 +417,115 @@ def probe_twilio_account(
     return result
 
 
+def is_gmail_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    return "gmail.com" in h or "googlemail.com" in h
+
+
+def probe_smtp_connection(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    use_tls: bool = True,
+) -> Dict[str, Any]:
+    """
+    Verify SMTP connectivity and authentication (EHLO + STARTTLS + LOGIN + QUIT) without sending any email.
+    Cached briefly by SHA-256 hash so /api/auth/provider-status?live=1 stays fast and never leaks secrets.
+    """
+    if not host or not username or not password:
+        return {
+            "reachable": False,
+            "valid": False,
+            "state": "unavailable",
+            "error": "Gmail SMTP is incomplete. Set SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, and SMTP_FROM_EMAIL.",
+        }
+
+    if is_gmail_host(host) and len(password) != 16:
+        return {
+            "reachable": False,
+            "valid": False,
+            "state": "unavailable",
+            "error": (
+                f"Gmail SMTP_PASSWORD must be a 16-character Gmail App Password (currently {len(password)} characters). "
+                "Generate a 16-character App Password in Google Account -> Security -> 2-Step Verification -> App passwords."
+            ),
+        }
+
+    key_hash = hashlib.sha256(f"{host}:{port}:{username}:{password}:{int(bool(use_tls))}".encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    cached = _SMTP_PROBE_CACHE.get(key_hash)
+    if cached and (now - cached[0]) < _RESEND_PROBE_TTL_SECONDS:
+        return cached[1]
+
+    class _ProbeIPv4SMTP(smtplib.SMTP):
+        def _get_socket(self, target_host, target_port, timeout):
+            for af, socktype, proto, _, sockaddr in socket.getaddrinfo(target_host, target_port, socket.AF_INET, socket.SOCK_STREAM):
+                sock = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    if timeout is not None:
+                        sock.settimeout(timeout)
+                    sock.connect(sockaddr)
+                    return sock
+                except OSError:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+            return super()._get_socket(target_host, target_port, timeout)
+
+    ssl_context = ssl.create_default_context()
+    try:
+        if port == 465 and not use_tls:
+            with smtplib.SMTP_SSL(host, port, timeout=4, context=ssl_context) as server:
+                server.ehlo()
+                server.login(username, password)
+        else:
+            with _ProbeIPv4SMTP(host, port, timeout=4) as server:
+                server.ehlo()
+                if use_tls or port == 587:
+                    try:
+                        server.starttls(context=ssl_context)
+                    except TypeError:
+                        server.starttls()
+                    server.ehlo()
+                server.login(username, password)
+        result = {"reachable": True, "valid": True, "state": "available_for_production", "error": ""}
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected):
+        result = {
+            "reachable": True,
+            "valid": False,
+            "state": "unavailable",
+            "error": (
+                "Gmail SMTP authentication failed. Verify SMTP_USERNAME and ensure SMTP_PASSWORD is a valid "
+                "16-character Gmail App Password with 2-Step Verification enabled."
+            ),
+        }
+    except (TimeoutError, socket.timeout, OSError):
+        is_render = bool(os.environ.get("RENDER"))
+        if is_render:
+            err = (
+                f"Outbound SMTP connection to {host}:{port} timed out or was blocked on Render "
+                "(Render Free Tier blocks outbound SMTP ports 25/465/587). Upgrade to a Render Paid plan for "
+                "direct Gmail SMTP, or set GMAIL_WEBHOOK_URL / BREVO_API_KEY for HTTPS (port 443) delivery."
+            )
+        else:
+            err = f"Could not reach SMTP server {host}:{port}. Check network access and SMTP_HOST/SMTP_PORT."
+        result = {"reachable": False, "valid": False, "state": "unavailable", "error": err}
+    except smtplib.SMTPException:
+        result = {
+            "reachable": True,
+            "valid": False,
+            "state": "unavailable",
+            "error": f"SMTP handshake failed on {host}:{port}. Verify SMTP_PORT=587 and SMTP_USE_TLS=True.",
+        }
+
+    _SMTP_PROBE_CACHE[key_hash] = (now, result)
+    return result
+
+
 def probe_resend_api_key(api_key: str, sender_domain: str = "") -> Dict[str, Any]:
     """Run a fast, non-sending live Resend API key & domain validation check (cached briefly by SHA-256 hash)."""
     fmt_ok, issue = validate_resend_api_key_format(api_key)
@@ -620,23 +732,28 @@ def get_smtp_config() -> Dict[str, Any]:
     gmail_webhook_secret = sanitize_env_value(current_app.config.get("GMAIL_WEBHOOK_SECRET", ""))
 
     is_render = bool(os.environ.get("RENDER"))
-    smtp_credentials_present = bool(host and username and password)
+    smtp_user_ok = bool(username and _EMAIL_ADDR_RE.match(_extract_bare_email(username)))
+    smtp_from_ok = bool(from_email and _EMAIL_ADDR_RE.match(_extract_bare_email(from_email)))
+    smtp_password_ok = bool(password and not _is_placeholder_secret(password))
+    smtp_gmail_pw_len_ok = bool((not is_gmail_host(host)) or is_testing or len(password) == 16)
+    smtp_credentials_present = bool(host and smtp_user_ok and smtp_from_ok and smtp_password_ok)
 
-    # Choose the best unrestricted email provider first; never let Resend's testing-only sandbox
-    # override Brevo, Google Apps Script HTTPS relay, or working local Gmail SMTP.
+    # Provider selection:
+    # 1. Optional HTTPS Gmail Relay (GMAIL_WEBHOOK_URL) or Brevo (BREVO_API_KEY) — port 443, works on Render Free Tier too
+    # 2. Gmail SMTP (SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL) — primary sender on localhost & Render
+    # 3. Optional Resend ONLY with a verified custom domain (resend.dev sandbox is disabled)
     https_provider = ""
-    if resend_api_key and resend_from_mode == "configured":
-        https_provider = "resend"
+    if gmail_webhook_url:
+        https_provider = "gmail_webhook"
     elif brevo_api_key:
         https_provider = "brevo"
-    elif gmail_webhook_url:
-        https_provider = "gmail_webhook"
-    elif not is_render and smtp_credentials_present:
+    elif smtp_credentials_present:
         https_provider = ""
-    elif resend_api_key:
+    elif resend_api_key and resend_from_mode == "configured":
         https_provider = "resend"
 
     missing: List[str] = []
+    smtp_format_error = ""
     if https_provider == "resend":
         if not resend_key_format_ok:
             missing.append("RESEND_API_KEY")
@@ -645,27 +762,31 @@ def get_smtp_config() -> Dict[str, Any]:
         ready = bool(resend_key_format_ok and resend_from_can_send)
     elif https_provider:
         ready = True
-    elif is_render:
-        # Render Free Tier blocks outbound SMTP ports (25/465/587); require HTTPS email API
-        ready = False
-        missing.append("RESEND_API_KEY")
-        if not resend_from_can_send:
-            missing.append("RESEND_FROM_EMAIL")
     else:
-        ready = smtp_credentials_present
-        if not ready:
-            missing.append("RESEND_API_KEY")
-            if not resend_from_can_send:
-                missing.append("RESEND_FROM_EMAIL")
+        if not host:
+            missing.append("SMTP_HOST")
+        if not smtp_user_ok:
+            missing.append("SMTP_USERNAME")
+        if not smtp_password_ok:
+            missing.append("SMTP_PASSWORD")
+        if not smtp_from_ok:
+            missing.append("SMTP_FROM_EMAIL")
+        if smtp_credentials_present and not smtp_gmail_pw_len_ok:
+            smtp_format_error = (
+                f"Gmail SMTP_PASSWORD must be a 16-character Gmail App Password (currently {len(password)} characters). "
+                "Generate a 16-character App Password in Google Account -> Security -> 2-Step Verification -> App passwords."
+            )
+            ready = False
+        else:
+            ready = bool(smtp_credentials_present and smtp_gmail_pw_len_ok)
 
     if https_provider == "brevo":
-        # Brevo allows any verified Gmail/custom sender address
-        brevo_sender = _extract_bare_email(email_from_raw) if email_from_raw else (username or from_email)
+        brevo_sender = _extract_bare_email(email_from_raw) if (email_from_raw and "resend.dev" not in email_from_raw.lower()) else (username or from_email)
         resolved_from_email = brevo_sender
     elif https_provider == "resend":
         resolved_from_email = resend_from_bare or from_email
     else:
-        resolved_from_email = from_email or resend_from_bare
+        resolved_from_email = from_email or username
 
     return {
         "host": host,
@@ -692,7 +813,9 @@ def get_smtp_config() -> Dict[str, Any]:
         "gmail_webhook_url": gmail_webhook_url,
         "gmail_webhook_secret": gmail_webhook_secret,
         "https_provider": https_provider,
-        "email_provider": https_provider or ("smtp" if ready else "none"),
+        "email_provider": https_provider or ("smtp" if (ready or smtp_credentials_present) else "none"),
+        "smtp_credentials_present": smtp_credentials_present,
+        "smtp_format_error": smtp_format_error,
         "is_render": is_render,
         "missing": missing,
         "ready": ready,
@@ -732,7 +855,10 @@ def get_safe_smtp_diagnostics(probe_live: bool = False) -> Dict[str, Any]:
         probe = probe_resend_api_key(cfg["resend_api_key"], sender_domain=sender_dom)
         if probe.get("valid") is True:
             api_auth_valid = "TRUE"
-            if cfg["resend_from_mode"] == "testing_restricted":
+            if cfg["resend_from_mode"] == "unavailable":
+                domain_verified = "FALSE"
+                delivery_mode = "UNAVAILABLE"
+            elif cfg["resend_from_mode"] == "testing_restricted":
                 domain_verified = "FALSE"
                 delivery_mode = "TESTING"
             elif probe.get("domain_verified") is True:
@@ -837,12 +963,37 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
     live_settings = probe_supabase_auth_settings(supabase_url, supabase_anon) if (probe_live and supabase_auth_ready) else None
 
     email_missing: List[str] = list(smtp_cfg["missing"])
-    email_error = ""
+    email_error = smtp_cfg.get("smtp_format_error", "")
     email_state = "available_for_production" if smtp_ready else "unavailable"
     email_production_ready = bool(smtp_ready and email_provider != "resend")
     resend_live_probe = None
+    smtp_live_probe = None
 
-    if email_provider == "resend":
+    if email_provider == "smtp":
+        if smtp_cfg.get("smtp_format_error"):
+            smtp_ready = False
+            email_state = "unavailable"
+            email_production_ready = False
+            email_error = smtp_cfg["smtp_format_error"]
+        elif smtp_ready and probe_live:
+            smtp_live_probe = probe_smtp_connection(
+                smtp_cfg["host"],
+                smtp_cfg["port"],
+                smtp_cfg["username"],
+                smtp_cfg["password"],
+                use_tls=smtp_cfg["use_tls"],
+            )
+            if smtp_live_probe.get("valid") is False:
+                smtp_ready = False
+                email_state = "unavailable"
+                email_production_ready = False
+                email_error = smtp_live_probe.get("error", "Gmail SMTP verification failed.")
+            elif smtp_live_probe.get("valid") is True:
+                smtp_ready = True
+                email_state = "available_for_production"
+                email_production_ready = True
+                email_error = ""
+    elif email_provider == "resend":
         if not smtp_cfg["resend_key_format_ok"]:
             smtp_ready = False
             email_state = "unavailable"
@@ -978,6 +1129,7 @@ def get_provider_readiness(probe_live: bool = False) -> Dict[str, Any]:
         "sms_otp_ready": sms_otp_ready,
         "supabase_live_settings": live_settings,
         "resend_live_probe": resend_live_probe,
+        "smtp_live_probe": smtp_live_probe,
         "twilio_live_probe": twilio_live_probe,
         "channels": {
             "supabase": {

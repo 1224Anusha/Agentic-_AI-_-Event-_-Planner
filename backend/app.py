@@ -125,15 +125,13 @@ def create_app(config_class=Config) -> Flask:
                 smtp_diag = get_safe_smtp_diagnostics()
                 startup_msg = (
                     f"[EMAIL CONFIG STARTUP] provider={smtp_diag['email_provider']} "
-                    f"RESEND_API_KEY_PRESENT={smtp_diag['resend_api_key_present']} "
-                    f"RESEND_KEY_FORMAT_OK={smtp_diag['resend_key_format_ok']} "
-                    f"RESEND_FROM_EMAIL_PRESENT={smtp_diag['resend_from_email_present']} "
-                    f"RESEND_CONFIGURED={smtp_diag['resend_configured']} "
-                    f"RESEND_API_AUTH_VALID={smtp_diag['resend_api_auth_valid']} "
-                    f"RESEND_DOMAIN_VERIFIED={smtp_diag['resend_domain_verified']} "
-                    f"RESEND_DELIVERY_MODE={smtp_diag['resend_delivery_mode']} "
-                    f"RESEND_PRODUCTION_READY={smtp_diag['resend_production_ready']} "
-                    f"email_from={smtp_diag['email_from_masked']} "
+                    f"EMAIL_READY={smtp_diag['ready']} "
+                    f"SMTP_HOST={smtp_diag['host']} SMTP_PORT={smtp_diag['port']} "
+                    f"SMTP_USE_TLS={smtp_diag['use_tls']} "
+                    f"SMTP_USERNAME={smtp_diag['username_masked']} "
+                    f"SMTP_FROM={smtp_diag['from_email_masked']} "
+                    f"SMTP_PASSWORD_SET={smtp_diag['password_configured']} "
+                    f"SMTP_PASSWORD_LEN={smtp_diag['password_length']} "
                     f"missing={smtp_diag['missing']} source={smtp_diag['source']}"
                 )
                 app.logger.info(startup_msg)
